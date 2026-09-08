@@ -1337,6 +1337,16 @@ def add_drivetrain(V, cfg):
             # Share serial port with controller to avoid opening the same port twice
             V.add(RoboHATDriver(cfg), inputs=['steering', 'throttle'])
 
+        elif cfg.DRIVE_TRAIN_TYPE == "UNOQ":
+            #
+            # Arduino UNO Q: the header pins belong to the board's MCU, not to
+            # Linux, so the servo and ESC are driven through it.  The bridge
+            # connection is shared with UnoQRcHatController if that is also in
+            # use, so only one is opened.
+            #
+            from donkeycar.parts.unoq import UnoQRcHatDriver
+            V.add(UnoQRcHatDriver(cfg), inputs=['steering', 'throttle'])
+
         elif cfg.DRIVE_TRAIN_TYPE == "PIGPIO_PWM":
             #
             # This driver is DEPRECATED in favor of 'DRIVE_TRAIN_TYPE == "PWM_STEERING_THROTTLE"'
