@@ -312,7 +312,8 @@ def drive(cfg, use_joystick=False, camera_type='single'):
 
     # This will use the cross track error and PID constants to try to steer back towards the path.
     pid = PIDController(p=cfg.PID_P, i=cfg.PID_I, d=cfg.PID_D)
-    pilot = PID_Pilot(pid, cfg.PID_THROTTLE, cfg.USE_CONSTANT_THROTTLE, min_throttle=cfg.PID_THROTTLE)
+    pilot = PID_Pilot(pid, cfg.PID_THROTTLE, cfg.USE_CONSTANT_THROTTLE, min_throttle=cfg.PID_THROTTLE,
+                      max_steering=getattr(cfg, 'PID_MAX_STEERING', None))
     if use_lookahead:
         pilot = LookAheadPilot(
             lookahead=cfg.PATH_LOOKAHEAD_METERS,
@@ -541,6 +542,14 @@ def add_gps(V, cfg, publish_pose=True):
                            ['gps/fused/x', 'gps/fused/y', 'gps/fused/yaw']),
                   threaded=False)
             return None
+        elif getattr(cfg, 'GPS_PREDICTION', False):
+            # predict the position between gps fixes, so a slow (e.g. 1 Hz)
+            # receiver still gives the pilot a fresh position every loop
+            if publish_pose:
+                from donkeycar.parts.gps_prediction import GpsPrediction
+                V.add(GpsPrediction(debug=cfg.GPS_DEBUG),
+                      inputs=['gps/positions'], outputs=['pos/x', 'pos/y'])
+            return nmea_player
         else:
             # rename gps utm position to pose values
             if publish_pose:
