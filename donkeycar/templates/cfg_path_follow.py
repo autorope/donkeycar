@@ -414,6 +414,13 @@ HAVE_IMU = False                # when true, this adds a Mpu6050 part and record
 IMU_SENSOR = 'mpu6050'          # (mpu6050|mpu9250|bno08x)
 IMU_ADDRESS = 0x68              # if AD0 pin is pulled high them address is 0x69, otherwise it is 0x68
 IMU_DLP_CONFIG = 0              # Digital Lowpass Filter setting (0:250Hz, 1:184Hz, 2:92Hz, 3:41Hz, 4:20Hz, 5:10Hz, 6:5Hz)
+# How the IMU is mounted on the car, so its readings (accel, gyro and the
+# BNO08x orientation) are reported in the car's frame: x forward, y left, z up.
+# Give (roll, pitch, yaw) in degrees of the IMU's axes relative to the car's,
+# e.g. (0, 0, 180) if the IMU's x axis points to the back of the car,
+# (0, 0, 90) if it points to the left, (180, 0, 0) if the IMU is upside down.
+# A 3x3 rotation matrix R with car_reading = R @ imu_reading also works.
+IMU_MOUNT_ROTATION = (0, 0, 0)
 
 # GPS + IMU Fusion: Use the BNO08x IMU to update position faster
 USE_FUSION = False              # Activate GPS + IMU Fusion

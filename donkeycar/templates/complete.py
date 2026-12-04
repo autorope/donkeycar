@@ -925,16 +925,19 @@ def add_odometry(V, cfg, threaded=True):
 def add_imu(V, cfg):
     imu = None
     if cfg.HAVE_IMU:
+        # How the IMU is mounted on the car; None if not in the config.
+        mount_rotation = getattr(cfg, 'IMU_MOUNT_ROTATION', None)
         if cfg.IMU_SENSOR.lower() == "bno08x":
             from donkeycar.parts.imu import Bno08xIMU
-            imu = Bno08xIMU(addr=cfg.IMU_ADDRESS)
+            imu = Bno08xIMU(addr=cfg.IMU_ADDRESS, mount_rotation=mount_rotation)
             V.add(imu,
                 outputs=['imu/accel', 'imu/gyro', 'imu/quat'], 
                 threaded=True)
         else:
             from donkeycar.parts.imu import IMU
             imu = IMU(sensor=cfg.IMU_SENSOR, addr=cfg.IMU_ADDRESS,
-                      dlp_setting=cfg.IMU_DLP_CONFIG)
+                      dlp_setting=cfg.IMU_DLP_CONFIG,
+                      mount_rotation=mount_rotation)
             V.add(imu, outputs=['imu/accel', 'imu/gyro', 'imu/temp'], threaded=True)
     return imu
 
