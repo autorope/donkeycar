@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 13 / 19 tasks.**
+**IN PROGRESS — 13 / 29 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ░░░░░░░░░░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -263,7 +263,10 @@ None of these block Phases 0–1, but all block Phase 3:
       `busio.I2C`-compatible object on the Linux side, so `imu.py`,
       `lidar.py` and `oled.py` can work on this board.
 - [ ] **4.2** Add a libgpiod-backed `PinProvider` for `/dev/gpiochip*`, so
-      native GPIO input/output works on the Uno Q (§1.3c).
+      native GPIO input/output works on the Uno Q (§1.3c). (Narrowed by
+      Phase 6: the *header* pins are the MCU's and are covered there. This
+      task is now only for the SoC's own gpiochips, which have no header and
+      no known use on a car, so it may simply be dropped.)
 
 ---
 
@@ -500,3 +503,260 @@ Measured on the board, driving from the web controller with a servo attached:
 The failsafe was also confirmed the hard way: after `kill -9` of the drive
 process, so `shutdown()` never ran, the MCU was left at `1500, 1500, 1` —
 throttle neutralised and the tripped flag set.
+
+---
+
+## 7. Phase 6 — a `UNOQ` pin provider
+
+### 7.1 Why
+
+Everything else in donkeycar reaches hardware through `parts/pins.py`: a pin
+id string such as `"PCA9685.1:40.1"` or `"RPI_GPIO.BOARD.33"` becomes an
+`InputPin`, `OutputPin` or `PwmPin`, and the drive trains (`PulseController`,
+the H-bridge motors), the encoders (`GpioEncoder`), `donkey calibrate` and
+`python -m donkeycar.parts.pins` all take one of those. The Uno Q skipped that
+layer: `UnoQRcHatDriver` and the `unoq_rc_hat` sketch hard-code two pins (D2,
+D5) and one job (servo + ESC). So none of the 29 places that build a pin from
+an id can use the board, `donkey calibrate` cannot calibrate it (which blocks
+task 3.1), and an H-bridge or an encoder would each need another bespoke
+sketch.
+
+The fix is the same shape as the PCA9685 provider: a pin controller that is
+not the Linux CPU, reached over a bus. Here the controller is the MCU and the
+bus is the router bridge. The goal is that **every header pin that can do
+input, output or PWM is available through `pins.py`**, not just D2 and D5.
+
+### 7.2 Decisions
+
+Proposed; each needs Ed's sign-off before the commit that depends on it.
+
+- **Decision 1. Pin ids are `UNOQ.<Arduino pin name>`**, e.g. `UNOQ.D5`, `UNOQ.A0`.
+  The board's own silkscreen names, so no numbering scheme to learn. `A0`–`A5`
+  are digital-capable too and are accepted as names for D14–D19 (exact mapping
+  from 6.1). The router address is not in the id: the provider uses the shared
+  default connection (see Decision 8).
+- **Decision 2. One general sketch, `arduino/unoq_pins/`, replaces `unoq_rc_hat`.**
+  It serves generic pin calls (mode, read, write, PWM, edge watching) *and*
+  keeps the RC-receiver capture, because only one sketch can run on the MCU
+  and measuring a 1–2 ms pulse needs MCU-side timing — a host 5.8 ms away
+  cannot do it from edge callbacks. RC capture becomes something the host
+  turns on for named pins (`rc_attach`) rather than fixed to D3/D4/D6.
+- **Decision 3. The car drives through the pin provider.** The Uno Q uses
+  `DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE"` with `UNOQ.D2` / `UNOQ.D5`,
+  i.e. the same `PulseController` path as a Pi + PCA9685 car, and gets
+  `donkey calibrate --pwm-pin UNOQ.D2` for free. `DRIVE_TRAIN_TYPE = "UNOQ"`
+  and `UnoQRcHatDriver` are removed. `CONTROLLER_TYPE = "UNOQ"`
+  (`UnoQRcHatController`) stays, re-pointed at the new sketch's RC capture.
+  Cost: none on the drive loop, because pin writes go through the writer
+  thread (Decisions 5 and 6), which also batches both channels into one
+  call per change, as `UnoQRcHatDriver` does today.
+- **Decision 4. Failsafe is generic: host silence stops every PWM output.** After
+  500 ms with no call from the host, the sketch sets every running PWM pin to
+  duty 0 (no pulses) and flags it as tripped. It cannot know which pin is the
+  throttle, so it cannot "neutralise throttle, keep steering" as `unoq_rc_hat`
+  does. No pulse is what a receiver produces on signal loss, which a car ESC
+  treats as stop, and duty 0 stops an H-bridge motor; a steering servo goes
+  limp. Digital outputs are left as they are (an H-bridge direction pin is
+  harmless once its duty pin is 0). *Must be verified against Ed's actual
+  ESC*, since signal-loss behaviour is ESC firmware.
+- **Decision 5. Pin writes never block; one writer thread per bridge sends
+  them.** `OutputPinUnoQ.output()` and `PwmPinUnoQ.duty_cycle()` only record
+  the new value and return at once. A single writer thread, owned by the
+  shared bridge (Decision 8), does the sending:
+  - **Only what changed.** A pin is sent only if its value differs from what
+    the MCU last acknowledged. This absorbs F1's tight `update()` loops.
+  - **Latest value wins.** If a pin is written several times while a batch
+    is on its way, only its newest value goes in the next batch.
+  - **One call per batch.** Everything that changed goes as a single
+    `pin_write_many` call, so an L298N two-wheel car's six pins cost one
+    round trip, not six (F3). The steering and throttle channels likewise
+    share one call, as `UnoQRcHatDriver` does today.
+  - **Self-paced.** The next batch is not sent until the previous reply
+    arrives, so commands cannot queue up in the router and go stale.
+  - **Keep-alive.** If nothing has been sent for 100 ms, it sends an empty
+    batch so the Decision 4 watchdog does not trip on a car holding a steady
+    throttle.
+
+  So the drive loop's rate never depends on the bridge, at 20 Hz, 30 Hz
+  (common with `path_follow`) or higher, whether or not the drive-train part
+  is threaded. The delay from a write to the pin is at most two round trips
+  (~12 ms) — one if the writer is idle — which is less than one 60 Hz servo
+  frame (16.7 ms), the rate at which a servo can respond anyway.
+- **Decision 6. The writer uses acknowledged calls, not notifications.**
+  MsgPack-RPC offers a *request* (`bridge.call`), which waits for the MCU's
+  reply, and a *notification* (`bridge.notify`), which is handed to the
+  router and forgotten. Since the writer thread already keeps the wait off
+  the caller (Decision 5), the call's ~5.8 ms costs nothing the drive loop
+  sees, and it buys three things a notification cannot:
+  - **Errors are reported.** A refused value, a sketch that is not flashed
+    (the router answers "method not found") or a hung MCU (timeout) comes
+    back to Python. Because the writer is asynchronous, an error is reported
+    one write late: it is logged at once, and raised as an exception from
+    that pin's next `output()` / `duty_cycle()`. A batch-wide failure
+    (timeout, closed bridge) is raised from the next write to every pin in
+    that batch.
+  - **MCU resets are noticed.** Each reply carries the sketch's boot counter.
+    If it changes, the MCU has restarted and lost its pin setup; the writer
+    logs a warning, re-applies every started pin's mode and frequency, then
+    resends current values. Without this, a reset would leave the car
+    stopped while Python believed it was driving.
+  - **Pacing.** The reply is what lets the writer wait before sending again.
+
+  `start()` does not go through the writer: it is a direct call, so a
+  frequency the pin cannot produce (Decision 9) raises `ValueError` at the
+  line that asked for it, and a pin is never in the writer's table unless the
+  MCU accepted it. Notifications are not used for writes at all.
+
+  Unverified until 6.3: whether `Arduino_RouterBridge` accepts a
+  variable-length array as a provided function's argument. If not, the batch
+  is sent as one packed byte string with a fixed record per pin.
+- **Decision 7. Edge input is pushed in batches.** For `InputPin.start(on_input,
+  edge)` the sketch counts matching edges in its interrupt and pushes
+  `pin_edges(pin, count, level)` every 10 ms when non-zero; the host calls
+  `on_input` once per counted edge. No edge is lost and the API is unchanged,
+  but callbacks arrive up to ~15 ms late in bursts — fine for counting
+  (encoders, `GpioEncoder`), wrong for timing pulses, which is why RC capture
+  stays MCU-side (Decision 2). `input()` is a real `digital_read` round trip, as the
+  interface says.
+- **Decision 8. One bridge connection per process.** The per-address cache now in
+  `unoq.py` moves to `unoq_bridge.py` so pins and `UnoQRcHatController`
+  share it. Pins use `DEFAULT_ADDRESS`; a non-default router address for pins
+  is not supported until someone needs it.
+- **Decision 9. PWM limits are enforced, not hoped for.** The sketch holds a table of
+  each PWM pin's timer clock and counter width (from 6.1) and refuses a period
+  the counter cannot hold, returning an error the host raises as
+  `ValueError`. This is what makes D3/D9/D10 safe to offer: per §6.3 their
+  16-bit counters at 32 MHz top out near a 2 ms period, so they are fine for
+  a ~1 kHz+ motor PWM and refused for a 60 Hz servo, instead of silently
+  emitting the wrong waveform.
+
+- **Decision 10. Enums name what each pin can do.** `pins.py` gets three `StrEnum`s
+  (Python ≥ 3.12 is already required), `UnoQInputPin`, `UnoQOutputPin` and
+  `UnoQPwmPin`. Each member's value is the pin-id string, so code can write
+  `pwm_pin_by_id(UnoQPwmPin.D2)` and config can still say `"UNOQ.D2"`:
+  `UnoQPwmPin.D2 == "UNOQ.D2"`. Membership comes from 6.1's measurements,
+  not the datasheet. A pin is in `UnoQPwmPin` only if its timer was shown to
+  validate periods. The enums also drive the provider's own checking:
+  `pwm_pin_by_id("UNOQ.D4")` raises `ValueError` naming the pins that *can*
+  do PWM, before any bridge traffic. Because PWM pins have frequency limits
+  (Decision 9), a `min_hz` lookup on `UnoQPwmPin` exposes each pin's floor, so the
+  error for D3 at 60 Hz can say why.
+
+Not in this phase: analog input (`analogRead` on A0–A5 — `pins.py` has no
+analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
+*input* as a general pin type.
+
+### 7.3 Findings
+
+- **F1. Threaded steering/throttle hammer their controller.**
+  `PWMSteering.update()` and `PWMThrottle.update()` (`parts/actuator.py`) are
+  `while self.running: self.controller.set_pulse(self.pulse)` with no sleep.
+  Against a PCA9685 that is merely wasteful I2C; against the bridge it would
+  be two threads issuing back-to-back 6 ms round trips forever, starving
+  everything else on the router. Decision 5's writer absorbs this inside the
+  provider (a repeated value is never resent), so `actuator.py` is not
+  touched.
+- **F2. `pins.py` already has a CLI** (`python -m donkeycar.parts.pins
+  --pwm-pin ... --out-pin ... --in-pin ...`), so the hardware checks below
+  need no new tool: one jumper wire from an output pin to an input pin is a
+  loopback test.
+- **F3. Most drive trains block the loop on every pin write.**
+  `add_drivetrain()` in `templates/complete.py` adds `PWM_STEERING_THROTTLE`'s
+  parts with `threaded=True`, but the motors of `DC_STEER_THROTTLE`,
+  `DC_TWO_WHEEL`, `DC_TWO_WHEEL_L298N` and the three `SERVO_HBRIDGE_*` types
+  without it, so their pin writes run on the drive loop itself. With a
+  blocking call per write, an L298N two-wheel car (six pins) would spend
+  ~12 ms of each frame on the two duty pins and ~36 ms on a direction
+  reversal — more than a whole 33 ms frame at 30 Hz. This is why writes go
+  through the writer thread (Decision 5) rather than being made directly.
+- **F4. The watchdog catches a dead process, not a hung drive loop.**
+  `PWMThrottle` runs on its own thread and resends its last pulse forever, so
+  if the vehicle loop hangs but the process lives, writes keep arriving and
+  the Decision 4 watchdog stays fed. It does trip on a crash, `kill -9` or a
+  dropped bridge, which §6.6 verified for the old sketch. A Pi + PCA9685 car
+  behaves the same (the PCA9685 holds its last pulse), and
+  `UnoQRcHatDriver`, which runs on the loop, was slightly better here.
+  Catching a hung loop needs the vehicle loop itself to feed the watchdog,
+  which is a change to `vehicle.py` for every board, so it is out of this
+  phase.
+
+### 7.4 Tasks
+
+One commit each. Hardware for verification: the board with a servo on D2,
+another on D5 (or the car's ESC), and one jumper wire.
+
+- [ ] **6.1** Map every header pin's capabilities. Extend the probe sketch to
+      walk *all* of the overlay's `zephyr_user` `pwms` entries (not just the
+      six in §6.3) and report pin, timer, cycles/sec, counter width and
+      whether a bad period is rejected; confirm which `D0`–`D21` / `A0`–`A5`
+      are plain GPIO (D0/D1 serial and the I2C pins noted as reserved). Record
+      the table here. This table is the source of Decision 10's enum membership.
+      *Verify:* the table is filled from the board's output, not reasoned
+      from the datasheet; each PWM pin's min frequency is stated.
+- [ ] **6.2** Move the shared-bridge cache from `unoq.py` into
+      `unoq_bridge.py` (Decision 8). No behaviour change.
+      *Verify:* `pytest donkeycar/tests/test_unoq.py` passes on the Mac and on
+      the board.
+- [ ] **6.3** Write `arduino/unoq_pins/`: `pin_mode`, `digital_write`,
+      `digital_read`, `pwm_set(pin, frequency_hz, duty)`, `pwm_stop`,
+      `pin_write_many` (Decision 5) with a boot counter in every reply
+      (Decision 6), `get_stats` (calls received, pins written, boot counter,
+      watchdog trips), the Decision 9 limits table, and the Decision 4 watchdog. Edges and RC come later.
+      *Verify:* flash it; with `python -m donkeycar.parts.unoq_bridge`, a
+      servo on D2 and D5 tracks `pwm_set` at 60 Hz; `pwm_set` on D3 at 60 Hz
+      is refused; a jumper D7→D8 reads back what `digital_write` set; killing
+      the host leaves the servos limp within ~0.5 s; `pin_write_many` sets
+      D2, D5 and D7 in one call; the reply carries a boot counter that goes
+      up after the MCU is reset. Whether a variable-length array argument
+      works, or the packed-bytes form was needed, is recorded as a finding
+      (Decision 6).
+- [ ] **6.4** Add edge watching to the sketch (Decision 7): `watch_edges(pin,
+      edge)`, `unwatch_edges(pin)`, batched `pin_edges` notifications.
+      *Verify:* jumper D7→D8, toggle D7 N times from the CLI, and
+      `--listen pin_edges` reports N edges.
+- [ ] **6.5** Add the writer thread (Decisions 5 and 6) to the shared bridge
+      in `unoq_bridge.py`: change-only, latest-wins, one `pin_write_many` per
+      batch, paced by replies, 100 ms keep-alive, deferred errors, and
+      re-applying pin setup when the boot counter changes. Tests against a
+      fake bridge, including: a slow fake MCU never makes a writer call
+      block; ten writes to one pin during a round trip send only the last.
+      *Verify:* tests pass on Mac and board; on the board, writing D2, D5 and
+      D7 from three threads in a tight loop for 10 s, the sketch's
+      `get_stats` shows far fewer `pin_write_many` calls than writes (at most
+      one per round trip, ~170/s), and the servos follow; resetting
+      the MCU mid-run (reflash the sketch) logs the reset and the servos
+      resume.
+- [ ] **6.6** Add `PinProvider.UNOQ` and `OutputPinUnoQ` to `pins.py`, with
+      `output_pin_by_id("UNOQ.D7")`, the `UnoQOutputPin` enum (Decision 10),
+      writes through the 6.5 writer, and tests against a fake bridge (including:
+      a name not in the enum is refused with no bridge call).
+      *Verify:* tests pass on Mac and board; `python -m donkeycar.parts.pins
+      --out-pin UNOQ.D7` toggles D7 (LED or meter).
+- [ ] **6.7** Add `PwmPinUnoQ`, `pwm_pin_by_id("UNOQ.D2", hz)` and the
+      `UnoQPwmPin` enum with its per-pin `min_hz` (Decision 10); writes go
+      through the 6.5 writer, and `start()` surfaces Decision 9's refusal as
+      `ValueError`.
+      *Verify:* tests pass on Mac and board; `donkey calibrate --pwm-pin
+      UNOQ.D2` moves the servo; `--pwm-pin UNOQ.D3 --hertz 60` fails with a
+      clear message.
+- [ ] **6.8** Add `InputPinUnoQ`, `input_pin_by_id("UNOQ.D8", pull)` and the
+      `UnoQInputPin` enum (Decision 10), over 6.4's batched edges.
+      *Verify:* tests pass on Mac and board; `python -m donkeycar.parts.pins
+      --out-pin UNOQ.D7 --in-pin UNOQ.D8 -int both` with a D7→D8 jumper counts
+      every edge.
+- [ ] **6.9** Move the car onto the provider (Decision 3): add `rc_attach` to the
+      sketch and point `UnoQRcHatController` at it; remove
+      `DRIVE_TRAIN_TYPE = "UNOQ"`, `UnoQRcHatDriver` and
+      `arduino/unoq_rc_hat/`; document `PWM_STEERING_THROTTLE` with
+      `UNOQ.D2` / `UNOQ.D5` in `cfg_complete.py`.
+      *Verify:* on the board, `manage.py drive` with the web controller
+      steering a servo holds the target rate at `DRIVE_LOOP_HZ = 20` and at
+      `DRIVE_LOOP_HZ = 30` (measured as in §6.6), and recording holds it too.
+      Then F3's case: a `DC_TWO_WHEEL_L298N` config on six UNOQ pins (LEDs or
+      a meter, no motors needed) holds 30 Hz while throttle is swept through
+      repeated direction reversals. Tests pass on Mac and board.
+- [ ] **6.10** Update `ARDUINO_UNO_Q_SETUP.md` and its test plan for the new
+      sketch, the pin ids, the pin table from 6.1, and calibration; check the
+      ESC's behaviour on watchdog trip (Decision 4) and record it.
+      *Verify:* the test plan is run as written on the board, from a fresh
+      ssh session, and every expected value matches.
