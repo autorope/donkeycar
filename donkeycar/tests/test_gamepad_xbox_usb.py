@@ -73,7 +73,7 @@ class TestMapCoversTheDevice(unittest.TestCase):
 class TestMeasuredAxisAttribution(unittest.TestCase):
     """
     Each of these was established by moving one control in isolation with
-    the axis events timestamped; see CONTROLLER_EVENTS_PLAN.md.  Legacy had
+    the axis events timestamped; see plans/CONTROLLER_EVENTS_PLAN.md.  Legacy had
     all four of them wrong.
     """
 

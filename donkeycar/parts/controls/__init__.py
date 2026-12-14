@@ -7,7 +7,7 @@ Input devices report button and axis state changes (this package's `device`
 and `linux` modules); those changes become one-shot events in the vehicle
 memory, which ordinary parts consume as inputs and run_conditions.
 
-See CONTROLLER_EVENTS_PLAN.md and issue #1097.
+See plans/CONTROLLER_EVENTS_PLAN.md and issue #1097.
 """
 
 from donkeycar.parts.controls.behaviors import (
