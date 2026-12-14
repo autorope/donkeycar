@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Checks the claims CONTROLLER_MIGRATION.md makes.
+Checks the claims plans/CONTROLLER_MIGRATION.md makes.
 
 A migration guide that has drifted from the code is worse than none: it
 sends someone to change a setting that no longer exists, or promises a name
