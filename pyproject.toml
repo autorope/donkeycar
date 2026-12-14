@@ -116,7 +116,7 @@ Homepage = "https://github.com/autorope/donkeycar"
 
 [tool.mypy]
 # Strict typing is being introduced module by module as the game-controller
-# event system lands (see CONTROLLER_EVENTS_PLAN.md).  Add each new module to
+# event system lands (see plans/CONTROLLER_EVENTS_PLAN.md).  Add each new module to
 # `files` in the commit that types it; the per-module block below carries the
 # `strict` flag set, which mypy does not accept as a per-module option.
 python_version = "3.12"
