@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 13 / 29 tasks.**
+**IN PROGRESS — 14 / 29 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ░░░░░░░░░░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓░░░░░░░░░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -392,6 +392,13 @@ is unverified and probably wrong.
 That matters because D9 and D10 are the pins an Arduino habit would reach for
 first, and they are exactly the ones to avoid.
 
+> **Corrected by task 6.1 (§7.5): the "avoid" verdicts above are wrong.**
+> TIM3 and TIM4 are 32-bit on the STM32U585 (`IS_TIM_32B_COUNTER_INSTANCE`
+> in ST's `stm32u585xx.h`), so accepting a 10 s period was the driver being
+> right, not failing to validate. Measured on the pin, D3, D9 and D10 produce
+> exact 50 Hz / 60 Hz servo pulses. All 15 PWM-capable header pins do, given
+> the routing workaround in §7.5.
+
 **Use D2 (TIM2_CH2) for one channel and D5 (TIM1_CH4) for the other.** Both
 are validated, both are plain non-complementary outputs, and 400 ns is still
 2,500 steps across a 1000 µs servo range — far finer than a servo resolves.
@@ -618,29 +625,44 @@ Proposed; each needs Ed's sign-off before the commit that depends on it.
   (encoders, `GpioEncoder`), wrong for timing pulses, which is why RC capture
   stays MCU-side (Decision 2). `input()` is a real `digital_read` round trip, as the
   interface says.
+
+  Only one pin per STM32 EXTI line can be watched at a time (§7.5), so the
+  six header pairs D0/A3, D1/A2, D3/A5, D5/D20, D6/A4 and D8/A0 are each
+  one-at-a-time. Starting edge watching on a pin whose partner is already
+  watched raises `RuntimeError` naming the partner. The sketch arms and
+  releases lines through Zephyr's GPIO API directly, not
+  `attachInterrupt`/`detachInterrupt`, because the core's `detachInterrupt`
+  never releases the line (F6).
 - **Decision 8. One bridge connection per process.** The per-address cache now in
   `unoq.py` moves to `unoq_bridge.py` so pins and `UnoQRcHatController`
   share it. Pins use `DEFAULT_ADDRESS`; a non-default router address for pins
   is not supported until someone needs it.
-- **Decision 9. PWM limits are enforced, not hoped for.** The sketch holds a table of
-  each PWM pin's timer clock and counter width (from 6.1) and refuses a period
-  the counter cannot hold, returning an error the host raises as
-  `ValueError`. This is what makes D3/D9/D10 safe to offer: per §6.3 their
-  16-bit counters at 32 MHz top out near a 2 ms period, so they are fine for
-  a ~1 kHz+ motor PWM and refused for a 60 Hz servo, instead of silently
-  emitting the wrong waveform.
+- **Decision 9. PWM limits are enforced, not hoped for.** Each PWM pin's
+  lowest frequency comes from its timer (§7.5): the 16-bit TIM1/TIM8 pins
+  (D5, D7, D11, D12, D13) count at 2.5 MHz and so cannot run below
+  **38.1 Hz** (a 26.2 ms period); the 32-bit TIM2/3/4 pins have no practical
+  floor. The Zephyr driver already refuses an over-long period on the 16-bit
+  timers (`-134`, `-ENOTSUP`, confirmed for every one of them), so the
+  sketch passes that code back and the host raises it as `ValueError`; the
+  `min_hz` on `UnoQPwmPin` (Decision 10) lets the provider refuse first,
+  with a message that says why. All 15 PWM pins handle donkeycar's 60 Hz.
+  Timers are shared (§7.5), so two pins on one timer can only run at one
+  frequency, as on a PCA9685. What the Zephyr driver does when a second
+  channel asks for a different period is not yet measured; 6.3 finds out,
+  and the sketch refuses the mismatch if the driver does not.
 
 - **Decision 10. Enums name what each pin can do.** `pins.py` gets three `StrEnum`s
   (Python ≥ 3.12 is already required), `UnoQInputPin`, `UnoQOutputPin` and
   `UnoQPwmPin`. Each member's value is the pin-id string, so code can write
   `pwm_pin_by_id(UnoQPwmPin.D2)` and config can still say `"UNOQ.D2"`:
   `UnoQPwmPin.D2 == "UNOQ.D2"`. Membership comes from 6.1's measurements,
-  not the datasheet. A pin is in `UnoQPwmPin` only if its timer was shown to
-  validate periods. The enums also drive the provider's own checking:
+  not the datasheet: a pin is in an enum only if the matching check passed
+  on the board. That gives 22 output pins, 22 input pins and 15 PWM pins;
+  the lists are in §7.5. The enums also drive the provider's own checking:
   `pwm_pin_by_id("UNOQ.D4")` raises `ValueError` naming the pins that *can*
   do PWM, before any bridge traffic. Because PWM pins have frequency limits
-  (Decision 9), a `min_hz` lookup on `UnoQPwmPin` exposes each pin's floor, so the
-  error for D3 at 60 Hz can say why.
+  (Decision 9), a `min_hz` lookup on `UnoQPwmPin` exposes each pin's floor,
+  so the error for D5 at 30 Hz can say why.
 
 Not in this phase: analog input (`analogRead` on A0–A5 — `pins.py` has no
 analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
@@ -679,13 +701,53 @@ analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
   Catching a hung loop needs the vehicle loop itself to feed the watchdog,
   which is a change to `vehicle.py` for every board, so it is out of this
   phase.
+- **F5. The Arduino core routes four PWM pins to the wrong pad.**
+  `analogWrite()` (`cores/arduino/wiring_analog.cpp`, `arduino:zephyr`
+  1.0.0) picks a timer's pinctrl entry by position: the Nth PWM pin on a
+  timer gets the Nth entry of that timer's `arduino` pinctrl state. The Uno
+  Q overlay lists those entries in a different order from `pwms` on two
+  timers: TIM1 has `ch4_pa11, ch3n_pb15, ch1n_pb13, ch2n_pb14` against
+  D5, D11, D12 (CH2N), D13 (CH1N), and TIM2 has `ch2_pb3, ch3_pb10,
+  ch4_pb11` against D2, D20 (CH4), D21 (CH3). So the timer is routed to
+  D13's pad for D12 and vice versa, and to D21's pad for D20 and vice versa.
+  Measured: core-routed 60 Hz on D12, D13, D20 and D21 produces nothing on
+  the pin; routed by pad, all four are exact. The upstream overlay on
+  `main` has the same order, so this is not fixed in 1.1.0 either. The
+  sketch works around it: it reads each timer's pinctrl entries from the
+  devicetree at compile time, matches the pad's port and line, and applies
+  that entry with the core's public `init_dev_apply_channel_pinctrl()`.
+  Worth reporting to Arduino.
+- **F6. `detachInterrupt()` never releases the EXTI line.** In
+  `cores/arduino/WInterrupts.cpp` it only clears the core's callback flag;
+  it never calls `gpio_pin_interrupt_configure(..., GPIO_INT_DISABLE)`. So
+  after D3 has used EXTI line 0, `attachInterrupt(A5)` cannot claim it, and
+  the core discards the `-EBUSY`. Measured: A0, A2, A3, A4 and A5 counted 0
+  of 20 edges after their D-pin partner had been watched, and 20 of 20 once
+  the probe released the line itself. A1, with no partner, always worked.
+- **F7. D20 and D21 have pull-ups on the board** (they are the I2C pins).
+  An internal pull-down cannot overcome them, so they read high with a
+  pull-down. They work as outputs, PWM, and inputs with pull-up or no pull;
+  `input_pin_by_id("UNOQ.D20", PinPull.PULL_DOWN)` should be refused.
+- **F8. The complementary outputs are not inverted.** D7 (TIM8_CH4N) and
+  D11, D12, D13 (TIM1_CHxN) measured the commanded 1500 µs high time, not
+  its complement, so nothing special is needed for them.
+- **F9. The MCU hung once and the failsafe cannot cover that.** During the
+  6.1 walk, one `pin_check` on D12 timed out and the MCU stopped answering
+  any call until re-flashed. It did not reproduce: D12 then passed four
+  times, including after replaying the exact call sequence. The likeliest
+  cause is the jumper's loose end brushing GND or AREF while D4 was being
+  driven, but that is unproven. What matters for the design is that the
+  Decision 4 watchdog runs in the sketch's `loop()`, so a hung MCU never
+  runs it, and the timers keep emitting the last pulse. Task 6.3 therefore
+  also arms the STM32's independent hardware watchdog, so a hung MCU resets
+  and its pins go idle.
 
 ### 7.4 Tasks
 
 One commit each. Hardware for verification: the board with a servo on D2,
 another on D5 (or the car's ESC), and one jumper wire.
 
-- [ ] **6.1** Map every header pin's capabilities. Extend the probe sketch to
+- [x] **6.1** Map every header pin's capabilities. Extend the probe sketch to
       walk *all* of the overlay's `zephyr_user` `pwms` entries (not just the
       six in §6.3) and report pin, timer, cycles/sec, counter width and
       whether a bad period is rejected; confirm which `D0`–`D21` / `A0`–`A5`
@@ -693,6 +755,8 @@ another on D5 (or the car's ESC), and one jumper wire.
       the table here. This table is the source of Decision 10's enum membership.
       *Verify:* the table is filled from the board's output, not reasoned
       from the datasheet; each PWM pin's min frequency is stated.
+      (Done: §7.5. All 22 pins measured through a jumper to a reference
+      pin, in two passes on 2026-12-14; found F5–F9 on the way.)
 - [ ] **6.2** Move the shared-bridge cache from `unoq.py` into
       `unoq_bridge.py` (Decision 8). No behaviour change.
       *Verify:* `pytest donkeycar/tests/test_unoq.py` passes on the Mac and on
@@ -701,11 +765,13 @@ another on D5 (or the car's ESC), and one jumper wire.
       `digital_read`, `pwm_set(pin, frequency_hz, duty)`, `pwm_stop`,
       `pin_write_many` (Decision 5) with a boot counter in every reply
       (Decision 6), `get_stats` (calls received, pins written, boot counter,
-      watchdog trips), the Decision 9 limits table, and the Decision 4 watchdog. Edges and RC come later.
+      watchdog trips), pad-matched PWM routing (F5), EXTI release (F6), the
+      STM32 independent watchdog (F9), the Decision 9 limits table, and the Decision 4 watchdog. Edges and RC come later.
       *Verify:* flash it; with `python -m donkeycar.parts.unoq_bridge`, a
       servo on D2 and D5 tracks `pwm_set` at 60 Hz; `pwm_set` on D3 at 60 Hz
       is refused; a jumper D7→D8 reads back what `digital_write` set; killing
-      the host leaves the servos limp within ~0.5 s; `pin_write_many` sets
+      the host leaves the servos limp within ~0.5 s; a deliberately hung
+      `loop()` (a debug call) resets the MCU via the hardware watchdog; `pin_write_many` sets
       D2, D5 and D7 in one call; the reply carries a boot counter that goes
       up after the MCU is reset. Whether a variable-length array argument
       works, or the packed-bytes form was needed, is recorded as a finding
@@ -760,3 +826,62 @@ another on D5 (or the car's ESC), and one jumper wire.
       ESC's behaviour on watchdog trip (Decision 4) and record it.
       *Verify:* the test plan is run as written on the board, from a fresh
       ssh session, and every expected value matches.
+
+### 7.5 Pin map, measured (task 6.1)
+
+Measured on 2026-12-14 with `arduino/unoq_pwm_probe/` (the `pin_info`,
+`pin_check` and `find_jumper` calls), one jumper wire from each pin to D4,
+and D4 itself checked against D12. The tables inside the sketch come from
+the board's devicetree (`arduino:zephyr` 1.0.0), not from this page.
+
+**Every header pin** passed digital output, digital input, internal pull-up
+and edge counting (20 of 20 edges). Internal pull-down passed everywhere but
+D20/D21 (F7). The 15 PWM pins produced, measured on the pin:
+
+| request | measured, all 15 pins | spread |
+|---|---|---|
+| 50 Hz, 1500 µs | 50.0 Hz, 1499.2–1499.8 µs | ±1 µs (the `micros()` resolution) |
+| 60 Hz, 1500 µs | 60.0 Hz, 1499.2–1499.7 µs | ±1 µs |
+| 1 kHz, 250 µs | 1000.4 Hz, 249.6–249.9 µs | |
+| 10 kHz, 25 µs | 10003.5–10003.9 Hz, 24.8–25.1 µs | |
+
+(The 0.04% high frequency is the MCU's `micros()` clock against the timer
+clock, not the PWM.)
+
+| Pin | Port | EXTI line, shared with | PWM | Timer clock | Lowest PWM | Notes |
+|---|---|---|---|---|---|---|
+| D0 | PB7 | 7, **A3** | — | | | `Serial1` RX when used |
+| D1 | PB6 | 6, **A2** | — | | | `Serial1` TX when used |
+| D2 | PB3 | 3 | TIM2_CH2 | 32 MHz, 31 ns | none | |
+| D3 | PB0 | 0, **A5** | TIM3_CH3 | 32 MHz, 31 ns | none | §6.3's "avoid" was wrong |
+| D4 | PA12 | 12 | — | | | |
+| D5 | PA11 | 11, **D20** | TIM1_CH4 | 2.5 MHz, 400 ns | 38.1 Hz | |
+| D6 | PB1 | 1, **A4** | TIM3_CH4 | 32 MHz, 31 ns | none | |
+| D7 | PB2 | 2 | TIM8_CH4N | 2.5 MHz, 400 ns | 38.1 Hz | complementary, not inverted (F8) |
+| D8 | PB4 | 4, **A0** | TIM3_CH1 | 32 MHz, 31 ns | none | |
+| D9 | PB8 | 8 | TIM4_CH3 | 32 MHz, 31 ns | none | §6.3's "avoid" was wrong |
+| D10 | PB9 | 9 | TIM4_CH4 | 32 MHz, 31 ns | none | |
+| D11 | PB15 | 15 | TIM1_CH3N | 2.5 MHz, 400 ns | 38.1 Hz | complementary, not inverted |
+| D12 | PB14 | 14 | TIM1_CH2N | 2.5 MHz, 400 ns | 38.1 Hz | core misroutes (F5) |
+| D13 | PB13 | 13 | TIM1_CH1N | 2.5 MHz, 400 ns | 38.1 Hz | core misroutes (F5) |
+| A0 | PA4 | 4, **D8** | — | | | |
+| A1 | PA5 | 5 | — | | | |
+| A2 | PA6 | 6, **D1** | — | | | |
+| A3 | PA7 | 7, **D0** | — | | | |
+| A4 | PC1 | 1, **D6** | — | | | |
+| A5 | PC0 | 0, **D3** | — | | | |
+| D20 (SDA) | PB11 | 11, **D5** | TIM2_CH4 | 32 MHz, 31 ns | none | board pull-up (F7); core misroutes (F5) |
+| D21 (SCL) | PB10 | 10 | TIM2_CH3 | 32 MHz, 31 ns | none | board pull-up (F7); core misroutes (F5) |
+
+"Lowest PWM" is 2.5 MHz / 65,536 for the 16-bit timers, and agrees with the
+driver refusing a 1 s period on exactly those five pins (`-134`). Shared
+timers: TIM1 drives D5, D11, D12, D13; TIM2 drives D2, D20, D21; TIM3 drives
+D3, D6, D8; TIM4 drives D9, D10; TIM8 drives D7.
+
+So the Decision 10 enums are:
+
+- `UnoQOutputPin`, `UnoQInputPin`: all 22 — D0–D13, A0–A5, D20, D21
+  (`UnoQInputPin` carries the F7 pull-down exception and the EXTI pairs)
+- `UnoQPwmPin`: the 15 — D2, D3, D5, D6, D7, D8, D9, D10, D11, D12, D13,
+  D20, D21
+

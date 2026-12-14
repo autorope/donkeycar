@@ -108,21 +108,30 @@ the period from the devicetree, and the overlay pins every PWM channel at
 500 Hz. Call Zephyr's `pwm_set_dt()` from the sketch instead, which sets
 period and pulse together.
 
-**Use D2 and D5.** Measured on the board (`arduino/unoq_pwm_probe/`):
+**Any of the 15 PWM pins can drive a servo:** D2, D3, D5–D13, D20 (SDA) and
+D21 (SCL), each measured on the pin with `arduino/unoq_pwm_probe/` at 50 Hz
+and 60 Hz to within 1 µs of a 1500 µs pulse. The full per-pin table, with
+timers and frequency limits, is in `ARDUINO_UNO_Q_PLAN.md` §7.5. The
+`unoq_rc_hat` sketch uses D2 for steering and D5 for throttle.
 
-| Pin | Timer | step | verdict |
+| Pins | Timer | step | lowest frequency |
 |---|---|---|---|
-| **D2** | TIM2_CH2 | 31 ns | good — 32-bit counter |
-| **D5** | TIM1_CH4 | 400 ns | good |
-| D7, D13 | TIM8/TIM1 | 400 ns | usable, but complementary outputs |
-| D3, D9 | TIM3/TIM4 | — | **avoid** |
+| D2, D3, D6, D8, D9, D10, D20, D21 | TIM2/3/4, 32-bit | 31 ns | no practical limit |
+| D5, D7, D11, D12, D13 | TIM1/TIM8, 16-bit | 400 ns | 38.1 Hz |
 
-Avoid D3 and D9 even though they *appear* to work. A 20 ms frame needs 640,000
-counts at their 32 MHz clock, which a 16-bit counter cannot hold, and the
-driver does not validate: those pins accept a 10-second period and return
-success. TIM1 and TIM8 correctly reject an impossible period with `-ENOTSUP`,
-so their success means something. D9 and D10 are the pins Arduino habit
-reaches for first, and they are the wrong ones here.
+An earlier version of this page said to avoid D3 and D9, because they accepted
+a 10-second period that a 16-bit counter cannot hold. They are 32-bit timers on
+this chip, so the period was genuinely reachable; measuring the waveform
+settled it.
+
+Two Arduino-core bugs matter if you write your own sketch for these pins (both
+in `arduino:zephyr` 1.0.0, and worked around in `unoq_pwm_probe`):
+
+- `analogWrite()` routes the timer to the wrong pad on **D12, D13, D20 and
+  D21** (each pair gets the other's), so they put out nothing.
+- `detachInterrupt()` never releases the pin's interrupt line, so a later
+  `attachInterrupt()` on a pin sharing it silently fails. The shared pairs are
+  D0/A3, D1/A2, D3/A5, D5/D20, D6/A4 and D8/A0.
 
 400 ns still gives 2,500 steps across a 1000 µs servo range, far finer than a
 servo resolves.
