@@ -1,6 +1,6 @@
 import logging
 import time
-from typing import Tuple
+from typing import TYPE_CHECKING, Any, Dict, Tuple
 
 from donkeycar.utils import is_number_type
 from donkeycar.parts.kinematics import NormalizeSteeringAngle, UnnormalizeSteeringAngle, TwoWheelSteeringThrottle
@@ -9,7 +9,27 @@ from donkeycar.parts.kinematics import Bicycle, InverseBicycle, BicycleUnnormali
 from donkeycar.parts.kinematics import differential_steering
 from donkeycar.parts.tachometer import Tachometer, MockEncoder
 
+if TYPE_CHECKING:
+    from donkeycar.parts.pins import InputPin
+
 logger = logging.getLogger(__name__)
+
+
+def encoder_input_pin(cfg: Any, pin_id: str) -> "InputPin":
+    """
+    Make the input pin for an encoder, with the pull in cfg.ENCODER_PULL.
+    :param cfg: configuration; one without ENCODER_PULL gets no pull
+    :param pin_id: pin specifier string, like "RPI_GPIO.BOARD.13"
+    :except: ValueError for an unknown ENCODER_PULL
+    """
+    from donkeycar.parts.pins import PinPull, input_pin_by_id
+
+    pulls: Dict[str, int] = {"NONE": PinPull.PULL_NONE, "UP": PinPull.PULL_UP, "DOWN": PinPull.PULL_DOWN}
+    pull = getattr(cfg, "ENCODER_PULL", "NONE")
+    if pull not in pulls:
+        raise ValueError(f"ENCODER_PULL is {pull!r}; it must be one of {', '.join(pulls)}")
+    return input_pin_by_id(pin_id, pulls[pull])
+
 
 class UnicycleDistance:
     def run(self, left, right):
@@ -40,14 +60,13 @@ class BicyclePose:
         self.odometer = None
         self.steerer = None
         self.bicycle = None
-        self.Running = False
+        self.running = False
 
         self.inputs = (0, 0)  # (throttle, steering)
         self.reading = (0, 0, 0, 0, 0, 0, 0, 0, None)
 
         if cfg.ENCODER_TYPE == "GPIO":
-            from donkeycar.parts import pins
-            self.encoder = GpioEncoder(gpio_pin=pins.input_pin_by_id(cfg.ODOM_PIN),
+            self.encoder = GpioEncoder(gpio_pin=encoder_input_pin(cfg, cfg.ODOM_PIN),
                         debounce_ns=cfg.ENCODER_DEBOUNCE_NS,
                         debug=cfg.ODOM_DEBUG)
         elif cfg.ENCODER_TYPE == "arduino":
@@ -126,6 +145,11 @@ class BicyclePose:
 
         return 0, 0, 0, 0, 0, 0, 0, 0, timestamp
 
+    def shutdown(self) -> None:
+        self.running = False
+        if self.tachometer:
+            self.tachometer.shutdown()
+
 
 class UnicyclePose:
     """
@@ -154,12 +178,11 @@ class UnicyclePose:
         self.reading = (0, 0, 0, 0, 0, 0, 0, 0, None)
 
         if cfg.ENCODER_TYPE == "GPIO":
-            from donkeycar.parts import pins
             self.encoder = [
-                GpioEncoder(gpio_pin=pins.input_pin_by_id(cfg.ODOM_PIN),
+                GpioEncoder(gpio_pin=encoder_input_pin(cfg, cfg.ODOM_PIN),
                         debounce_ns=cfg.ENCODER_DEBOUNCE_NS,
                         debug=cfg.ODOM_DEBUG),
-                GpioEncoder(gpio_pin=pins.input_pin_by_id(cfg.ODOM_PIN_2),
+                GpioEncoder(gpio_pin=encoder_input_pin(cfg, cfg.ODOM_PIN_2),
                             debounce_ns=cfg.ENCODER_DEBOUNCE_NS,
                             debug=cfg.ODOM_DEBUG)
             ]
@@ -260,3 +283,8 @@ class UnicyclePose:
             return self.reading
 
         return 0, 0, 0, 0, 0, 0, 0, 0, timestamp
+
+    def shutdown(self) -> None:
+        self.running = False
+        for tachometer in self.tachometer or []:
+            tachometer.shutdown()

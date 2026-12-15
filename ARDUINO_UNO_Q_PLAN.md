@@ -480,7 +480,7 @@ direction pays it.
         (Done 2026-12-15. Also on the board: D7 pulsing D8 through the jumper,
         50 of 50 ticks at 20 Hz in each of three runs; the same script raised
         the `AttributeError` before the fix.)
-  - [ ] **5.8.2** Settings. `cfg_complete.py` lacks most of what the pose parts
+  - [x] **5.8.2** Settings. `cfg_complete.py` lacks most of what the pose parts
         read (`HAVE_ODOM_2`, `ENCODER_PPR`, `TACHOMETER_MODE`, `WHEEL_RADIUS`
         and others), so `HAVE_ODOM = True` cannot work there. Both templates
         default `ODOM_PIN` to a bare number, but `input_pin_by_id` needs a
@@ -489,6 +489,11 @@ direction pays it.
         one.
         *Verify:* unit tests build both pose parts from each template's
         config with `UNOQ` pins and the fake MCU, and check the pull and stop.
+        (Done 2026-12-15. `ENCODER_PULL` is `"NONE"`, `"UP"` or `"DOWN"`. The
+        default `ODOM_PIN_2` was 14, a ground pin on a Pi's header; it is now
+        `RPI_GPIO.BOARD.29`. Also on the board, with `complete`'s config and a
+        30 Hz loop: 60 pulses from D7 gave 0.5938 m, as calculated, with each
+        pull, and D8 stopped watching at shutdown, freeing its partner A0.)
   - [ ] **5.8.3** Measure one and two single-channel encoders on the board, with
         the D7 to D8 jumper as a stand-in: D7 makes pulses at a known rate.
         A second encoder needs a second jumper. Find the highest rate counted

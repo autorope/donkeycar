@@ -1,0 +1,112 @@
+"""
+The pose parts must work from each template's own configuration, with the
+encoders on Arduino UNO Q header pins (a fake MCU, tests/unoq_fake.py).
+"""
+import os
+import time
+from typing import Any, Iterator
+
+import pytest
+
+pytest.importorskip("msgpack")
+
+import donkeycar.parts.unoq_bridge as unoq_bridge  # noqa: E402
+from donkeycar.config import Config  # noqa: E402
+from donkeycar.parts.pins import PinEdge, input_pin_by_id  # noqa: E402
+from donkeycar.parts.pose import BicyclePose, UnicyclePose  # noqa: E402
+from donkeycar.templates import complete  # noqa: E402
+from donkeycar.vehicle import Vehicle  # noqa: E402
+
+from .unoq_fake import FakeMCU, wait_until  # noqa: E402
+
+INPUT, INPUT_PULLUP, INPUT_PULLDOWN = 0, 2, 3       # the sketch's pin modes
+
+
+@pytest.fixture(params=["cfg_complete.py", "cfg_path_follow.py"])
+def cfg(request: pytest.FixtureRequest) -> Config:
+    config = Config()
+    config.from_pyfile(os.path.join(os.path.dirname(complete.__file__), request.param))
+    config.HAVE_ODOM = True
+    return config
+
+
+@pytest.fixture
+def unoq_cfg(cfg: Config) -> Config:
+    cfg.ODOM_PIN = "UNOQ.D8"
+    cfg.ODOM_PIN_2 = "UNOQ.D9"
+    return cfg
+
+
+@pytest.fixture
+def mcu(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeMCU]:
+    fake = FakeMCU()
+    writer = unoq_bridge.UnoQPinWriter(fake)
+    listener = unoq_bridge.UnoQEdgeListener(fake)
+    monkeypatch.setattr(unoq_bridge, "shared_pin_writer", lambda *args: writer)
+    monkeypatch.setattr(unoq_bridge, "shared_edge_listener", lambda *args: listener)
+    yield fake
+    listener.close()
+    writer.close()
+
+
+def test_default_pins_are_valid_pin_ids(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    made = []
+    monkeypatch.setattr("donkeycar.parts.pins.InputPinGpio", lambda *args: made.append(args))
+    input_pin_by_id(cfg.ODOM_PIN)
+    input_pin_by_id(cfg.ODOM_PIN_2)
+    assert len(made) == 2
+
+
+def test_one_encoder_measures_distance(unoq_cfg: Config, mcu: FakeMCU) -> None:
+    pose = BicyclePose(unoq_cfg)
+    pose.run(0.5, 0.0)                              # sets the direction
+    mcu.push_edges(8, unoq_cfg.ENCODER_PPR, 1)      # one wheel turn
+    turn = 2 * 3.14159 * unoq_cfg.WHEEL_RADIUS
+    assert wait_until(lambda: pose.run(0.5, 0.0)[0] == pytest.approx(turn, rel=1e-3))
+    pose.shutdown()
+
+
+def test_two_encoders_measure_a_turn(unoq_cfg: Config, mcu: FakeMCU) -> None:
+    pose = UnicyclePose(unoq_cfg)
+    assert mcu.watched == {8: PinEdge.RISING, 9: PinEdge.RISING}
+    pose.run(0.5, 0.0)
+    mcu.push_edges(9, unoq_cfg.ENCODER_PPR, 1)      # only the right wheel
+    half_turn = 3.14159 * unoq_cfg.WHEEL_RADIUS     # the centre goes half as far
+    assert wait_until(lambda: pose.run(0.5, 0.0)[0] == pytest.approx(half_turn, rel=1e-3))
+    pose.shutdown()
+
+
+@pytest.mark.parametrize("pull, mode", [("NONE", INPUT), ("UP", INPUT_PULLUP), ("DOWN", INPUT_PULLDOWN)])
+def test_encoder_pull(unoq_cfg: Config, mcu: FakeMCU, pull: str, mode: int) -> None:
+    unoq_cfg.ENCODER_PULL = pull
+    pose = UnicyclePose(unoq_cfg)
+    assert (mcu.modes[8], mcu.modes[9]) == (mode, mode)
+    pose.shutdown()
+
+
+def test_a_config_from_before_encoder_pull_still_works(unoq_cfg: Config, mcu: FakeMCU) -> None:
+    del unoq_cfg.ENCODER_PULL
+    pose = BicyclePose(unoq_cfg)
+    assert mcu.modes[8] == INPUT
+    pose.shutdown()
+
+
+def test_an_unknown_pull_is_refused_with_the_choices(unoq_cfg: Config, mcu: FakeMCU) -> None:
+    unoq_cfg.ENCODER_PULL = "SIDEWAYS"
+    with pytest.raises(ValueError, match="ENCODER_PULL.*NONE.*UP.*DOWN"):
+        BicyclePose(unoq_cfg)
+    assert mcu.watched == {}
+
+
+@pytest.mark.parametrize("two", [False, True])
+def test_stopping_the_vehicle_stops_the_encoders(unoq_cfg: Config, mcu: FakeMCU, two: bool) -> None:
+    unoq_cfg.HAVE_ODOM_2 = two
+    vehicle = Vehicle()
+    complete.add_odometry(vehicle, unoq_cfg)
+    assert len(mcu.watched) == (2 if two else 1)
+    vehicle.start(rate_hz=50, max_loop_count=5)     # calls stop() at the end
+    assert mcu.watched == {}
+    pose: Any = vehicle.parts[0]["part"]
+    assert not pose.running
+    time.sleep(0.05)
+    assert not vehicle.parts[0]["thread"].is_alive()
