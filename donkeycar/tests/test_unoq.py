@@ -13,7 +13,7 @@ import pytest
 msgpack = pytest.importorskip("msgpack")
 
 from donkeycar.parts.unoq_bridge import (  # noqa: E402
-    UnoQBridge, UnoQBridgeError, DEFAULT_ADDRESS, _coerce,
+    UnoQBridge, UnoQBridgeError, DEFAULT_ADDRESS, _coerce, shared_bridge,
 )
 from donkeycar.parts.unoq import (  # noqa: E402
     UnoQRcHatDriver, UnoQRcHatController, reset_shared_bridges,
@@ -425,7 +425,7 @@ def test_both_parts_share_one_connection(monkeypatch):
     A car uses the driver and the controller together.  Opening two
     connections to the router for that would be wasteful and confusing.
     """
-    import donkeycar.parts.unoq as unoq
+    import donkeycar.parts.unoq_bridge as unoq_bridge
     opened = []
 
     def fake_bridge(address):
@@ -434,7 +434,7 @@ def test_both_parts_share_one_connection(monkeypatch):
         opened.append(b)
         return b
 
-    monkeypatch.setattr(unoq, "UnoQBridge", fake_bridge)
+    monkeypatch.setattr(unoq_bridge, "UnoQBridge", fake_bridge)
     reset_shared_bridges()
     try:
         cfg = cfg_stub()
@@ -447,7 +447,7 @@ def test_both_parts_share_one_connection(monkeypatch):
 
 
 def test_reset_shared_bridges_closes_and_forgets(monkeypatch):
-    import donkeycar.parts.unoq as unoq
+    import donkeycar.parts.unoq_bridge as unoq_bridge
     socks = []
 
     def fake_bridge(address):
@@ -455,7 +455,7 @@ def test_reset_shared_bridges_closes_and_forgets(monkeypatch):
         socks.append(sock)
         return make_bridge(sock)
 
-    monkeypatch.setattr(unoq, "UnoQBridge", fake_bridge)
+    monkeypatch.setattr(unoq_bridge, "UnoQBridge", fake_bridge)
     reset_shared_bridges()
     UnoQRcHatDriver(cfg_stub())
     reset_shared_bridges()
@@ -470,9 +470,58 @@ def test_an_explicit_bridge_bypasses_the_cache():
     b = make_bridge(sock)
     d = UnoQRcHatDriver(cfg_stub(), bridge=b)
     assert d.bridge is b
-    import donkeycar.parts.unoq as unoq
-    assert unoq._bridges == {}
+    import donkeycar.parts.unoq_bridge as unoq_bridge
+    assert unoq_bridge._shared == {}
     b.close()
+
+
+def test_shared_bridge_is_one_connection_per_address(monkeypatch):
+    """
+    The pin provider and the RC controller both reach the MCU; each asking
+    for the shared connection must get the same one, not open another.
+    """
+    import donkeycar.parts.unoq_bridge as unoq_bridge
+    opened = []
+
+    def fake_bridge(address):
+        b = make_bridge(FakeSocket({}))
+        opened.append((address, b))
+        return b
+
+    monkeypatch.setattr(unoq_bridge, "UnoQBridge", fake_bridge)
+    reset_shared_bridges()
+    try:
+        first = shared_bridge()
+        assert shared_bridge() is first
+        assert shared_bridge(DEFAULT_ADDRESS) is first
+        other = shared_bridge("tcp://127.0.0.1:7500")
+        assert other is not first
+        assert [a for a, _ in opened] == [DEFAULT_ADDRESS, "tcp://127.0.0.1:7500"]
+    finally:
+        reset_shared_bridges()
+
+
+def test_parts_and_shared_bridge_share_one_connection(monkeypatch):
+    """
+    A part built from config and a direct shared_bridge() caller -- as the pin
+    provider will be -- must land on the same connection.
+    """
+    import donkeycar.parts.unoq_bridge as unoq_bridge
+    opened = []
+
+    def fake_bridge(address):
+        b = make_bridge(FakeSocket({"set_pulse": lambda st, th: 0}))
+        opened.append(b)
+        return b
+
+    monkeypatch.setattr(unoq_bridge, "UnoQBridge", fake_bridge)
+    reset_shared_bridges()
+    try:
+        d = UnoQRcHatDriver(cfg_stub())
+        assert shared_bridge() is d.bridge
+        assert len(opened) == 1
+    finally:
+        reset_shared_bridges()
 
 
 #

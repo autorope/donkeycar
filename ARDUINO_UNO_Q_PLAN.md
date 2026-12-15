@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 14 / 29 tasks.**
+**IN PROGRESS — 15 / 29 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓░░░░░░░░░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓░░░░░░░░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -711,12 +711,18 @@ analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
   ch4_pb11` against D2, D20 (CH4), D21 (CH3). So the timer is routed to
   D13's pad for D12 and vice versa, and to D21's pad for D20 and vice versa.
   Measured: core-routed 60 Hz on D12, D13, D20 and D21 produces nothing on
-  the pin; routed by pad, all four are exact. The upstream overlay on
-  `main` has the same order, so this is not fixed in 1.1.0 either. The
+  the pin; routed by pad, all four are exact. Re-measured on 1.1.0, the
+  latest release, after upgrading the board's core on 2026-12-14: same
+  result, and `main` still has the same overlay order and routing code. A
+  wire-free test sketch also showed that `analogWrite(20)` alone drives the
+  untouched D21 constantly high. The
   sketch works around it: it reads each timer's pinctrl entries from the
   devicetree at compile time, matches the pad's port and line, and applies
   that entry with the core's public `init_dev_apply_channel_pinctrl()`.
-  Worth reporting to Arduino.
+  There was no earlier report (no issue, PR or forum thread found), and `main` still picks entries by position. Confirmed positively
+  too: after `analogWrite(D13)`, which routes D12's pad as a side effect, a
+  core-routed 60 Hz on D12 measures 60.0 Hz / 1499.3 µs. Reported upstream
+  as arduino/ArduinoCore-zephyr#835 (2026-12-14).
 - **F6. `detachInterrupt()` never releases the EXTI line.** In
   `cores/arduino/WInterrupts.cpp` it only clears the core's callback flag;
   it never calls `gpio_pin_interrupt_configure(..., GPIO_INT_DISABLE)`. So
@@ -724,6 +730,10 @@ analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
   the core discards the `-EBUSY`. Measured: A0, A2, A3, A4 and A5 counted 0
   of 20 edges after their D-pin partner had been watched, and 20 of 20 once
   the probe released the line itself. A1, with no partner, always worked.
+  Already fixed upstream by arduino/ArduinoCore-zephyr PR #786 (merged
+  2026-11-26, found on a nRF52840: "`detachInterrupt()` leaves the pin
+  interrupt armed"), which is after the 1.1.0 release, so no released core
+  has the fix yet.
 - **F7. D20 and D21 have pull-ups on the board** (they are the I2C pins).
   An internal pull-down cannot overcome them, so they read high with a
   pull-down. They work as outputs, PWM, and inputs with pull-up or no pull;
@@ -757,10 +767,16 @@ another on D5 (or the car's ESC), and one jumper wire.
       from the datasheet; each PWM pin's min frequency is stated.
       (Done: §7.5. All 22 pins measured through a jumper to a reference
       pin, in two passes on 2026-12-14; found F5–F9 on the way.)
-- [ ] **6.2** Move the shared-bridge cache from `unoq.py` into
+- [x] **6.2** Move the shared-bridge cache from `unoq.py` into
       `unoq_bridge.py` (Decision 8). No behaviour change.
       *Verify:* `pytest donkeycar/tests/test_unoq.py` passes on the Mac and on
       the board.
+      (Done: public `shared_bridge(address)` and `reset_shared_bridges()` in
+      `unoq_bridge.py`; `unoq.py` keeps a wrapper that reads
+      `UNOQ_BRIDGE_ADDRESS` and re-exports `reset_shared_bridges`. 59 tests
+      pass on the Mac and on the board, two of them new; mypy clean. Also
+      checked against the real router: same connection twice, a fresh one
+      after a reset.)
 - [ ] **6.3** Write `arduino/unoq_pins/`: `pin_mode`, `digital_write`,
       `digital_read`, `pwm_set(pin, frequency_hz, duty)`, `pwm_stop`,
       `pin_write_many` (Decision 5) with a boot counter in every reply

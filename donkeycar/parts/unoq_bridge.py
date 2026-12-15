@@ -27,7 +27,7 @@ Typical use, against the unoq_rc_hat sketch in arduino/:
     bridge.provide("rc_input", lambda st, th, mode: ...)
 
 """
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import logging
 import socket
 import threading
@@ -119,7 +119,7 @@ class UnoQBridge:
         self._send_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._next_msgid = 0
-        self._pending: Dict[int, Tuple[threading.Event, list]] = {}
+        self._pending: Dict[int, Tuple[threading.Event, List[Tuple[Any, Any]]]] = {}
         self._handlers: Dict[str, Callable[..., Any]] = {}
         self._closed = False
 
@@ -161,7 +161,8 @@ class UnoQBridge:
                 raise UnoQBridgeError("Bridge is closed")
             self._next_msgid = (self._next_msgid + 1) % (2 ** 32)
             msgid = self._next_msgid
-            done, slot = threading.Event(), []
+            done = threading.Event()
+            slot: List[Tuple[Any, Any]] = []     # filled with (error, result)
             self._pending[msgid] = (done, slot)
 
         try:
@@ -311,6 +312,47 @@ class UnoQBridge:
     def __repr__(self) -> str:
         return (f"UnoQBridge(address={self.address!r}, "
                 f"{'closed' if self._closed else 'open'})")
+
+
+#
+# ----- one connection per router per process -----
+#
+# Several parts can need the MCU at once -- the RC controller, and every pin
+# the pins.py provider hands out -- and they must not each open a connection
+# to the router.  So connections are cached per address, and every user asks
+# for the shared one rather than threading a bridge object between parts.
+#
+_shared: Dict[str, UnoQBridge] = {}
+_shared_lock = threading.Lock()
+
+
+def shared_bridge(address: str = DEFAULT_ADDRESS) -> UnoQBridge:
+    """
+    The process-wide connection to the router at this address, opened on
+    first use.
+    :param address: router address, unix:// or tcp://
+    :return: the shared connection
+    :except: UnoQBridgeError if the router cannot be reached
+    """
+    with _shared_lock:
+        existing = _shared.get(address)
+        if existing is not None:
+            return existing
+        created = UnoQBridge(address)
+        _shared[address] = created
+        return created
+
+
+def reset_shared_bridges() -> None:
+    """Close and forget the shared connections.  For tests and teardown."""
+    with _shared_lock:
+        cached = list(_shared.values())
+        _shared.clear()
+    for b in cached:
+        try:
+            b.close()
+        except Exception as e:
+            logger.warning(f"Error closing bridge {b}: {e}")
 
 
 #

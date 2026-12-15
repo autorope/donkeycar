@@ -86,8 +86,8 @@ static const uint32_t pwm_timers[] = { DT_FOREACH_PROP_ELEM(ZU, pwms, PWM_TIMER)
  * core's analogWrite() picks an entry by position -- the Nth PWM pin on a
  * timer gets the timer's Nth entry -- but on this board's overlay the two
  * lists are in different orders for TIM1 (D12/D13) and TIM2 (D20/D21), so it
- * routes those timers to the wrong pad.  route_pwm() matches on the pad
- * instead. */
+ * routes those timers to the wrong pad (arduino/ArduinoCore-zephyr#835).
+ * route_pwm() matches on the pad instead. */
 struct PinctrlRef {
   const struct device *dev;
   uint32_t pinmux;      /* STM32_PINMUX(): port, line, mode */
