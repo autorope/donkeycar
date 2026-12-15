@@ -307,6 +307,8 @@ class GpioEncoder(AbstractEncoder):
         self._cb_counter = 0
         self.direction = 0
         self.pin = gpio_pin
+        # for logging only; InputPin does not promise a pin number
+        self.pin_name = f"{type(gpio_pin).__name__}({getattr(gpio_pin, 'pin_number', '')})"
         self.debounce_ns:int = debounce_ns
         self.debounce_time:int = 0
         if self.debounce_ns > 0:
@@ -335,7 +337,7 @@ class GpioEncoder(AbstractEncoder):
     def start_ticks(self):
         # configure GPIO pin
         self.pin.start(on_input=lambda: self._cb(), edge=PinEdge.RISING)
-        logger.info(f'GpioEncoder on InputPin "RPI_GPIO.{self.pin.pin_scheme_str}.{self.pin.pin_number}" started.')
+        logger.info(f'GpioEncoder on {self.pin_name} started.')
 
     def poll_ticks(self, direction:int):  
         """
@@ -348,7 +350,7 @@ class GpioEncoder(AbstractEncoder):
 
     def stop_ticks(self):
         self.pin.stop()
-        logger.info(f'GpioEncoder on InputPin "RPI_GPIO.{self.pin.pin_scheme_str}.{self.pin.pin_number}" stopped.')
+        logger.info(f'GpioEncoder on {self.pin_name} stopped.')
 
     def get_ticks(self, encoder_index:int=0) -> int:
         """

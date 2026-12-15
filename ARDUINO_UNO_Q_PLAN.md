@@ -472,11 +472,14 @@ direction pays it.
       **19.8 Hz**, 200 frames in 10.1 s.)
 - **5.8** Wheel encoders on header pins, feeding donkeycar's odometry parts
   (`BicyclePose` for one encoder, `UnicyclePose` for two). One commit each:
-  - [ ] **5.8.1** Make `GpioEncoder` start on any `InputPin`. Its log messages
+  - [x] **5.8.1** Make `GpioEncoder` start on any `InputPin`. Its log messages
         read `pin_scheme_str`, which only the `RPI_GPIO` pins have, so it
         raises `AttributeError` on `UNOQ` and `PIGPIO` pins.
         *Verify:* unit tests start, count and stop an encoder on a `UNOQ` pin
         (fake MCU) and on a minimal `InputPin`; they fail before the fix.
+        (Done 2026-12-15. Also on the board: D7 pulsing D8 through the jumper,
+        50 of 50 ticks at 20 Hz in each of three runs; the same script raised
+        the `AttributeError` before the fix.)
   - [ ] **5.8.2** Settings. `cfg_complete.py` lacks most of what the pose parts
         read (`HAVE_ODOM_2`, `ENCODER_PPR`, `TACHOMETER_MODE`, `WHEEL_RADIUS`
         and others), so `HAVE_ODOM = True` cannot work there. Both templates
