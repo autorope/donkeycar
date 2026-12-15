@@ -1037,7 +1037,7 @@ another on D5 (or the car's ESC), and one jumper wire.
         `manage.py` that passes it. Since fixed.
       - 4 of those 205 images were 320x240, not 160x120: `CvCam.poll` stores
         the camera's frame in `self.frame` before resizing it, so the drive
-        loop can pick up the unresized one. Not yet fixed.)
+        loop can pick up the unresized one. Since fixed.)
 - [ ] **6.10** Update `ARDUINO_UNO_Q_SETUP.md` and its test plan for the new
       sketch, the pin ids, the pin table from 6.1, and calibration; check the
       ESC's behaviour on watchdog trip (Decision 4) and record it.
