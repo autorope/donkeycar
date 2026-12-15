@@ -1034,7 +1034,7 @@ another on D5 (or the car's ESC), and one jumper wire.
         Hz recording. Cause (camera, cable, hub or board) not yet known.
       - `complete.py` ignores `CAMERA_INDEX` for `CVCAM`, always opening
         `/dev/video0`, here the video decoder; these runs used a scratch
-        `manage.py` that passes it. Not yet fixed.
+        `manage.py` that passes it. Since fixed.
       - 4 of those 205 images were 320x240, not 160x120: `CvCam.poll` stores
         the camera's frame in `self.frame` before resizing it, so the drive
         loop can pick up the unresized one. Not yet fixed.)
