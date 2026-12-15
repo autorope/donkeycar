@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 22 / 29 tasks.**
+**IN PROGRESS — 23 / 30 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓▓▓▓▓░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓▓▓▓▓▓░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -816,7 +816,7 @@ analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
   running, 0 of 300 after the kill), but the servo horns stayed stiff. That
   is the servos' own signal-loss behaviour, which a sketch cannot change.
   Steering therefore holds its last angle on a host crash; throttle depends
-  on the ESC, still to be checked in 6.10.
+  on the ESC, still to be checked in 6.11.
 
 ### 7.4 Tasks
 
@@ -1046,11 +1046,31 @@ another on D5 (or the car's ESC), and one jumper wire.
       - 4 of those 205 images were 320x240, not 160x120: `CvCam.poll` stores
         the camera's frame in `self.frame` before resizing it, so the drive
         loop can pick up the unresized one. Since fixed.)
-- [ ] **6.10** Update `ARDUINO_UNO_Q_SETUP.md` and its test plan for the new
-      sketch, the pin ids, the pin table from 6.1, and calibration; check the
-      ESC's behaviour on watchdog trip (Decision 4) and record it.
+- [x] **6.10** Update `ARDUINO_UNO_Q_SETUP.md` and its test plan for the new
+      sketch, the pin ids, the pin table from 6.1, and calibration. (The ESC
+      check that was part of this task is now 6.11: no ESC was attached.)
       *Verify:* the test plan is run as written on the board, from a fresh
       ssh session, and every expected value matches.
+      (Done 2026-12-15. The guide had no test plan; it now has nine steps.
+      Steps 1-8 match on the board, with three substitutions: a clean export
+      of this branch in place of `~/projects/donkeycar`, whose checkout is
+      older; the web controller driven over its websocket, not by hand in a
+      browser; and the servo position read back from the MCU, not watched.
+      Step 9 is the ESC check and has not been run. Running the plan found
+      two mistakes in the guide, both fixed:
+
+      - The config left `USE_JOYSTICK_AS_DEFAULT` at its default, `True`.
+        With no gamepad plugged in, the gamepad part's zeros replace the
+        browser's steering, and D2 stayed at centre for the whole drive.
+        With `False`, 31 of 31 steering readbacks were right.
+      - The D7 to D8 edge count gave 31, not 30, on the first run after an
+        MCU reset, because D7 floats until it is set up. With D8 pulled down
+        it was 30 in six runs of six.)
+- [ ] **6.11** Check what Ed's ESC does when the pulses stop (Decision 4), and
+      record it in `ARDUINO_UNO_Q_SETUP.md`. Needs an ESC and motor, wheels off
+      the ground. **To be done before the car first drives.**
+      *Verify:* step 9 of the setup guide's test plan: with the wheels turning
+      slowly, `kill -9` of the drive program stops them within about a second.
 
 ### 7.5 Pin map, measured (task 6.1)
 

@@ -8,11 +8,14 @@ on a real board; see `ARDUINO_UNO_Q_PLAN.md` for the work still outstanding.
 
 | | |
 |---|---|
-| Camera | **Yes** — OpenCV reads `/dev/video0`. Use `CAMERA_TYPE = "CVCAM"`. |
+| Camera | **Yes** — a USB camera through OpenCV. Use `CAMERA_TYPE = "CVCAM"` and check `CAMERA_INDEX`; see "Power and the USB camera". |
 | Autopilot inference | **Yes** — `ai-edge-litert` imports, so `.tflite` models run. |
-| Servo/ESC output | **Yes** — `DRIVE_TRAIN_TYPE = "UNOQ"`, driven by the board's own MCU. No PCA9685 needed. |
-| Driving from a browser | **Yes** — 19.93 Hz loop, recording at 19.8 Hz. |
-| Driving from an RC transmitter | Code is in place (`CONTROLLER_TYPE = "UNOQ"`) but **untested** — no receiver was available. |
+| Servo output | **Yes** — `DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE"` on `UNOQ` pins, driven by the board's own MCU. No PCA9685 needed. |
+| ESC output | The throttle signal is the same kind of pulse, measured correct, but **no ESC has been connected yet**. See "If the host goes silent" before you drive one. |
+| Other drive trains on header pins | **Yes** — any that take pin ids. `DC_TWO_WHEEL_L298N` held 30 Hz on six `UNOQ` pins (pin signals checked; no motors attached). |
+| `donkey calibrate` | **Yes** — `--pwm-pin UNOQ.D2`. |
+| Driving from a browser | **Yes** — recording with a USB camera at 19.7 Hz (20 Hz target) and 29.4 Hz (30 Hz target). |
+| Driving from an RC transmitter | `CONTROLLER_TYPE = "UNOQ"` reads simulated receiver pulses to within 3 µs, but is **untested with a real receiver**. |
 | `RPI_GPIO` / `PIGPIO` pin providers | **No** — both are Raspberry Pi only. |
 | `parts/imu.py`, `parts/lidar.py`, `parts/oled.py` | **No** — see "Blinka" below. |
 | `donkey ui` | Not installed by the `unoq` extra; see "Optional: kivy". |
@@ -76,6 +79,34 @@ Mind the disk: the stock image leaves about 2.4 GB free on `/`, and the
 `unoq` extra uses a good part of it. Do not add torch or tensorflow to the
 car — train off-board and copy a `.tflite` across.
 
+## Power and the USB camera
+
+**Power the board from a proper supply, not a computer's USB port.** Fed from
+a Mac's USB-C port through a hub, the board itself ran fine, but a USB camera
+on that hub lost data in nearly every frame: torn pictures, a green strip along
+the bottom, or "Unable to start CvCam", with error -71 in the kernel log. The
+drive loop kept its rate throughout, so nothing but the pictures showed it. On
+a better supply, with the same camera and hub, every frame was complete. **Look
+at a few recorded images before you collect training data.**
+
+**Check the camera's index after every reboot.** The board's own video decoder
+and encoder are `/dev/video*` devices too, and they can trade places with the
+camera when the board starts. List them with:
+
+```bash
+for v in /sys/class/video4linux/*; do echo "$(basename $v): $(cat $v/name)"; done
+```
+
+```
+video0: Macally mZoomCam: Macally mZoom
+video1: Macally mZoomCam: Macally mZoom
+video2: qcom-venus-encoder
+video3: qcom-venus-decoder
+```
+
+Set `CAMERA_INDEX` to the lowest number carrying your camera's name, here 0. If
+it names the decoder instead, the car stops with "Unable to start CvCam".
+
 ## The header pins belong to the MCU
 
 **A PCA9685 on the UNO header SDA/SCL is invisible to Linux.** The
@@ -98,47 +129,94 @@ is Phase 5 of `ARDUINO_UNO_Q_PLAN.md` and is not finished yet. A round trip
 through the bridge to the MCU measures ~5.8 ms median, so two per frame fits
 inside a 20 Hz loop.
 
-## Servo PWM from the MCU
+## Header pins: the `UNOQ` pin provider
 
-The Uno Q does **not** need a PCA9685. The MCU drives the steering servo and
-ESC directly, as the DIY Robocars RC hat does.
+The Uno Q does **not** need a PCA9685. The MCU runs one sketch,
+`arduino/unoq_pins/`, that offers every header pin to Linux, and
+`donkeycar/parts/pins.py` uses it wherever donkeycar takes a pin id.
 
-`analogWrite()` will not do it — it calls `pwm_set_pulse_dt()`, which takes
-the period from the devicetree, and the overlay pins every PWM channel at
-500 Hz. Call Zephyr's `pwm_set_dt()` from the sketch instead, which sets
-period and pulse together.
+### Flash the sketch
 
-**Any of the 13 PWM pins can drive a servo:** D2, D3, D5–D13, D20 (SDA) and
-D21 (SCL), each measured on the pin with `arduino/unoq_pwm_probe/` at 50 Hz
-and 60 Hz to within 1 µs of a 1500 µs pulse. The full per-pin table, with
-timers and frequency limits, is in `ARDUINO_UNO_Q_PLAN.md` §7.5. The
-`unoq_rc_hat` sketch uses D2 for steering and D5 for throttle.
+Once per board; it survives power-off. Flashing replaces whatever sketch the
+MCU was running.
 
-| Pins | Timer | step | lowest frequency |
+```bash
+arduino-cli lib install Arduino_RouterBridge
+cd ~/projects/donkeycar/arduino/unoq_pins
+arduino-cli compile --fqbn arduino:zephyr:unoq .
+arduino-cli upload --fqbn arduino:zephyr:unoq .
+```
+
+### Pin ids
+
+A pin id is `UNOQ.` and the name printed on the board: `UNOQ.D5`, `UNOQ.A0`.
+SDA is `UNOQ.D20` and SCL is `UNOQ.D21`. In code, the enums `UnoQOutputPin`,
+`UnoQInputPin` and `UnoQPwmPin` in `parts/pins.py` list the pins that can do
+each job, and their values are these ids.
+
+**All 22 pins can be a digital input or output. These 13 can also do PWM:**
+
+| PWM pins | Timer | Frequency | Step |
 |---|---|---|---|
-| D2, D3, D6, D8, D9, D10, D20, D21 | TIM2/3/4, 32-bit | 31 ns | no practical limit |
-| D5, D7, D11, D12, D13 | TIM1/TIM8, 16-bit | 400 ns | 38.1 Hz |
+| D2, D20, D21 | TIM2, 32-bit | 1–320000 Hz | 31 ns |
+| D3, D6, D8 | TIM3, 32-bit | 1–320000 Hz | 31 ns |
+| D9, D10 | TIM4, 32-bit | 1–320000 Hz | 31 ns |
+| D5, D11, D12, D13 | TIM1, 16-bit | 39–25000 Hz | 400 ns |
+| D7 | TIM8, 16-bit | 39–25000 Hz | 400 ns |
 
-An earlier version of this page said to avoid D3 and D9, because they accepted
-a 10-second period that a 16-bit counter cannot hold. They are 32-bit timers on
-this chip, so the period was genuinely reachable; measuring the waveform
-settled it.
+What will be refused, with a message saying why:
 
-Two Arduino-core bugs matter if you write your own sketch for these pins (both
-in `arduino:zephyr` 1.0.0, and worked around in `unoq_pwm_probe`):
+- **A frequency outside the pin's range**, such as 30 Hz on D5.
+- **Two frequencies on one timer.** Pins in the same row share a timer, so they
+  must all run at the same frequency. Servos and ESCs at 60 Hz can share.
+- **Watching edges on both pins of a pair** that share an interrupt line:
+  D0/A3, D1/A2, D3/A5, D5/D20, D6/A4, D8/A0. This affects encoders and RC
+  receiver channels, not outputs.
+- **A pull-down on D20 or D21.** The board has pull-ups there.
 
-- `analogWrite()` routes the timer to the wrong pad on **D12, D13, D20 and
-  D21** (each pair gets the other's), so they put out nothing.
+An output pin is a level, not a waveform: switched faster than about 50 Hz,
+some changes are skipped. Use a PWM pin for anything that pulses.
+
+The full measured pin map is in `ARDUINO_UNO_Q_PLAN.md` §7.5.
+
+### If the host goes silent
+
+The sketch protects against three failures:
+
+| What happens | What the MCU does |
+|---|---|
+| The car program crashes or is killed | After 500 ms with no call, stops the pulses on every PWM pin. Digital outputs keep their level. |
+| The sketch itself hangs | A hardware watchdog resets the MCU in about 500 ms, and every pin goes idle. |
+| The MCU resets while driving | donkeycar notices, sets the pins up again and resends the **current** steering and throttle. |
+
+What the car does when the pulses stop depends on the servo and the ESC:
+
+- **Steering** may go limp or hold its last angle. The two servos tested held.
+- **Throttle: not tested.** No pulses is what an ESC sees when a receiver loses
+  signal, and many stop the motor. **Yours must be checked with the wheels off
+  the ground before you drive**; step 9 of the test plan is how.
+
+Two cases are not covered. If the drive loop hangs but the program stays
+alive, the last throttle keeps being sent. And in the third row, a car that was
+moving carries on moving.
+
+### Writing your own sketch
+
+You don't need to for donkeycar. If you do, `analogWrite()` cannot drive a
+servo: it runs every pin at 500 Hz. Use Zephyr's `pwm_set_dt()`. Two Arduino
+core bugs also matter, both present in `arduino:zephyr` 1.1.0 and worked
+around in `unoq_pins`:
+
+- `analogWrite()` sends **D12, D13, D20 and D21** to the wrong pin (each pair
+  gets the other's), so they put out nothing. Reported as
+  arduino/ArduinoCore-zephyr#835.
 - `detachInterrupt()` never releases the pin's interrupt line, so a later
-  `attachInterrupt()` on a pin sharing it silently fails. The shared pairs are
-  D0/A3, D1/A2, D3/A5, D5/D20, D6/A4 and D8/A0.
-
-400 ns still gives 2,500 steps across a 1000 µs servo range, far finer than a
-servo resolves.
+  `attachInterrupt()` on the pin sharing it silently fails.
 
 ### Wiring the servo
 
-Signal to D2 (steering) or D5 (throttle), and ground to any header GND.
+Any PWM pin will do. This guide uses D2 for steering and D5 for throttle:
+signal to the pin, and ground to any header GND.
 
 - **Power the servo externally.** A small servo idles at tens of milliamps but
   can pull over an amp when it stalls or slews under load, which will brown
@@ -163,8 +241,9 @@ the linkage never pushes the wheels past their lock, which is what
 ## Diagnostic sketches
 
 `arduino/unoq_i2c_scan/` scans the MCU's three `Wire` buses and reports over
-the bridge; `arduino/unoq_pwm_probe/` reports which pins can carry servo PWM
-and at what resolution. Build and flash either with:
+the bridge; `arduino/unoq_pwm_probe/` measures each pin's abilities. The car
+needs neither. **Either one replaces `unoq_pins`**, so flash that again before
+you drive. Build and flash with:
 
 ```bash
 cd arduino/unoq_pwm_probe      # or arduino/unoq_i2c_scan
@@ -199,26 +278,36 @@ Debian's `~/.bashrc` returns early for non-interactive shells, so this does
 not affect `scp`, `rsync` or `ssh host "<command>"`.
 
 ```bash
-# what the MCU last applied: "steering, throttle, failsafe_tripped"
-# the third field is 1 when nothing has commanded for 500ms, which is normal
-# after a one-shot call like this -- it is the failsafe doing its job
-python -m donkeycar.parts.unoq_bridge get_last_pulse
+# is the sketch answering, and what has it seen?
+python -m donkeycar.parts.unoq_bridge get_stats
 
-# command a pulse pair (microseconds)
-python -m donkeycar.parts.unoq_bridge set_pulse 1500 1500
+# one pin: [mode, level or duty, hz, edge].  Mode 5 is PWM, 1 an output,
+# 0 an input, -1 not set up.  PWM duty is in 1/65536ths of the period.
+python -m donkeycar.parts.unoq_bridge pin_state 2
 
-# the RC receiver, as the MCU sees it: "steering, throttle, mode, age_ms"
-python -m donkeycar.parts.unoq_bridge get_rc
+# the lowest and highest PWM frequency a pin can do
+python -m donkeycar.parts.unoq_bridge pwm_limits 5
+```
 
-# watch what the MCU pushes, and at what rate
-python -m donkeycar.parts.unoq_bridge --listen rc_input --seconds 3
+In `get_stats`, `boot` goes up at each MCU reset and starts again after a power
+cut. `trips` counts the times 500 ms of silence stopped a pulse; it goes up by
+one whenever a car program that was driving PWM pins exits.
+
+These calls take Arduino pin numbers: D0–D13 are 0–13, A0–A5 are 14–19, D20 is
+20 and D21 is 21. The comment at the top of `unoq_pins.ino` lists every method.
+
+To drive or read pins by id, use the pin tester:
+
+```bash
+# servo-style pulses on D2 for 3 seconds: 60 Hz, 9% duty, so 1500 us
+python -m donkeycar.parts.pins --pwm-pin UNOQ.D2 --hertz 60 --duty 0.09 --time 3
 ```
 
 `python -m donkeycar.parts.unoq_bridge --help` lists the rest. If the router
 is not running you get
 `Cannot reach arduino-router at /var/run/arduino-router.sock`.
 
-These are the same calls the drive train makes; the class behind them is
+These are the same calls the pin provider makes; the class behind them is
 `UnoQBridge` in `donkeycar/parts/unoq_bridge.py`. It is donkeycar's own
 MsgPack-RPC client, **not** part of Arduino's `arduino_app_bricks` — that
 package ships only inside App Lab's Docker image and is not installed on the
@@ -239,41 +328,73 @@ Then put the following in `~/mycar/myconfig.py`:
 ```python
 # --- camera: USB webcam through OpenCV ---
 CAMERA_TYPE = "CVCAM"          # not "WEBCAM", which is the pygame path
-CAMERA_INDEX = 0               # /dev/video0
+CAMERA_INDEX = 0               # check this: see "Power and the USB camera"
 IMAGE_W = 160
 IMAGE_H = 120
 IMAGE_DEPTH = 3
 
 # --- drive train: servo and ESC driven by the board's own MCU ---
-# Flash arduino/unoq_rc_hat/ to the MCU first.  Steering goes to D2,
-# throttle to D5; see "Servo PWM from the MCU" for why those pins.
-DRIVE_TRAIN_TYPE = "UNOQ"
-UNOQ_STEERING_MID = 1500       # pulse width for straight ahead
-UNOQ_MAX_FORWARD = 2000        # full throttle
-UNOQ_STOPPED_PWM = 1500        # neutral
-UNOQ_MAX_REVERSE = 1000        # full reverse
+# Flash arduino/unoq_pins/ to the MCU first.
+DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE"
+PWM_STEERING_THROTTLE = {
+    "PWM_STEERING_PIN": "UNOQ.D2",
+    "PWM_STEERING_SCALE": 1.0,
+    "PWM_STEERING_INVERTED": False,
+    "PWM_THROTTLE_PIN": "UNOQ.D5",
+    "PWM_THROTTLE_SCALE": 1.0,
+    "PWM_THROTTLE_INVERTED": False,
+    "STEERING_LEFT_PWM": 430,       # replace all five: see "Calibrate"
+    "STEERING_RIGHT_PWM": 307,
+    "THROTTLE_FORWARD_PWM": 430,
+    "THROTTLE_STOPPED_PWM": 368,
+    "THROTTLE_REVERSE_PWM": 307,
+}
 
-# Optional: drive from an RC transmitter instead of the browser.
-# Untested -- no receiver was available.  Channels on D3, D4, D6.
+# --- drive from the browser ---
+# The default, True, expects a gamepad.  With none plugged in, it overrides
+# the browser and the car does not steer.
+USE_JOYSTICK_AS_DEFAULT = False
+
+# Optional: drive from an RC receiver instead of the browser.
+# Untested with a real receiver.  Needs the setting above to be True.
 # CONTROLLER_TYPE = "UNOQ"
+# UNOQ_RC_STEERING_PIN = "UNOQ.D3"
+# UNOQ_RC_THROTTLE_PIN = "UNOQ.D4"
+# UNOQ_RC_MODE_PIN = "UNOQ.D6"     # or None
 
 # --- autopilot: train off-board, run a .tflite here ---
 DEFAULT_MODEL_TYPE = "tflite_linear"
 ```
 
-The pulse widths above are conservative defaults, **not calibration values
-for your car**. Run `donkey calibrate` and replace them, or the steering
-linkage will be driven past the wheels' lock.
+`DRIVE_TRAIN_TYPE = "UNOQ"` and the `unoq_rc_hat` sketch, from earlier versions
+of this page, are gone. **A config that still names `"UNOQ"` starts with no
+steering or throttle and no error**, so change it to the above.
 
-Then drive it:
+### Calibrate
+
+The five pulse values above are conservative starting points, **not calibration
+values for your car**. Uncorrected, they can push the steering linkage past the
+wheels' lock. With the **wheels off the ground**, find the steering values:
+
+```bash
+donkey calibrate --pwm-pin UNOQ.D2
+```
+
+Type a number and press Enter to move the servo; `q` quits. One step is about
+4 µs, so 368 is centre (1500 µs), and 246 and 491 are 1000 and 2000 µs. Work
+outwards from 368 in small steps, stop before the linkage binds, and note the
+values for full left and full right. Do the same for the throttle with
+`--pwm-pin UNOQ.D5` to find stopped, full forward and full reverse.
+
+### Drive
 
 ```bash
 cd ~/mycar
 python manage.py drive
 ```
 
-and open `http://<board>:8887/drive`. Measured on the board: a 19.93 Hz drive
-loop and recording at 19.8 Hz, at 46% of one core.
+and open `http://<board>:8887/drive`. With a USB camera, a 20 Hz loop measured
+19.7 Hz and a 30 Hz loop 29.4 Hz, both while recording.
 
 If the drive train cannot reach the MCU you will see
 `Cannot reach arduino-router at /var/run/arduino-router.sock` — check that
@@ -286,7 +407,7 @@ tensorflow or torch on the board.
 
 donkeycar is a Python project, and the two boards this drive train is modelled
 on — the Robo HAT MM1 and the DIY Robocars RC hat — both run **CircuitPython**
-on the microcontroller. So the obvious question is why `arduino/unoq_rc_hat/`
+on the microcontroller. So the obvious question is why `arduino/unoq_pins/`
 is a `.ino`.
 
 **Because on the UNO Q the MCU cannot run Python, and does not need to.**
@@ -303,19 +424,18 @@ So the Python did not go away, it moved to where the board puts it:
 
 | | MM1 / DIY hat | UNO Q |
 |---|---|---|
-| Pulse maths, scaling, trim | CircuitPython on the MCU | **Python** — `parts/unoq.py` |
+| Pulse maths, scaling, trim | CircuitPython on the MCU | **Python** — `parts/actuator.py`, `parts/pins.py` |
 | Transport to the host | CircuitPython UART | **Python** — `parts/unoq_bridge.py` |
 | Pin timing and PWM generation | CircuitPython on the MCU | C++ sketch |
 
 What stays in C++ is only what must be on the MCU: interrupt-driven RC pulse
 capture, `pwm_set_dt()` output, and the failsafe.
 
-The failsafe is the clearest case. It neutralises the throttle when the host
-stops commanding — a crashed drive loop, a hung process, a killed ssh session.
-That was verified by `kill -9`-ing the drive process so its `shutdown()` never
-ran; the MCU returned the throttle to neutral on its own. Written in Python on
-the Linux side it would die alongside the very thing it exists to protect
-against.
+The failsafe is the clearest case. It stops the PWM pulses when the host stops
+calling — a crashed drive loop, a killed process, a dropped connection. That
+was verified by `kill -9`-ing the host program so it could not clean up; the
+MCU stopped the pulses on its own. Written in Python on the Linux side it would
+die alongside the very thing it exists to protect against.
 
 ### Python on the MCU is not available today
 
@@ -379,3 +499,148 @@ if you want the UI locally:
 ```bash
 uv pip install kivy "kivy-garden.matplotlib"
 ```
+
+## Test plan
+
+Run this on a new board, or after changing the sketch or the pin code. It takes
+about 15 minutes. It assumes donkeycar is installed as above in
+`~/projects/donkeycar`.
+
+**You need:** one jumper wire **from D7 to D8**. A servo on D2 is optional: use
+one that isn't connected to a steering linkage. **Leave the ESC disconnected**
+until step 9.
+
+Open a new terminal on your computer and log in to the board. Each step says
+what you should see. `donkey` programs also print a banner and messages that
+`RPi.GPIO` and `pigpio` were not imported; both are normal here.
+
+```bash
+ssh arduino@<board>
+source ~/env/bin/activate
+```
+
+**1. Flash the sketch and check it answers.**
+
+```bash
+cd ~/projects/donkeycar/arduino/unoq_pins
+arduino-cli compile --fqbn arduino:zephyr:unoq .
+arduino-cli upload --fqbn arduino:zephyr:unoq .
+sleep 5
+python -m donkeycar.parts.unoq_bridge get_stats
+```
+
+Expect a line starting `{'batches': 0, 'boot':` and containing `'trips': 0`.
+
+**2. Run the unit tests.**
+
+```bash
+cd ~/projects/donkeycar
+python -m pytest -q donkeycar/tests/test_unoq.py donkeycar/tests/test_unoq_pins.py donkeycar/tests/test_unoq_pin_writer.py donkeycar/tests/test_cv_camera.py
+```
+
+Expect `passed` and no `failed` in the last line.
+
+**3. Output and input.** D7 switches five times a second; D8 reads it through
+the jumper and counts each change. (The pull-down keeps the wire low until D7
+starts; without it, the first run after an MCU reset can count one extra.)
+
+```bash
+python -m donkeycar.parts.pins --out-pin UNOQ.D7 --in-pin UNOQ.D8 --pull down -int both --hertz 5 --time 3 2>/dev/null | grep -c "^[+-] 8"
+```
+
+Expect `30`.
+
+**4. Frequency limits.**
+
+```bash
+python -m donkeycar.parts.unoq_bridge pwm_limits 2
+python -m donkeycar.parts.unoq_bridge pwm_limits 5
+donkey calibrate --pwm-pin UNOQ.D5 --pwmFreq 30
+```
+
+Expect `[1, 320000]`, then `[39, 25000]`, then a message that D5 cannot do
+30 Hz. The last command returns to the prompt by itself.
+
+**5. PWM pulse width, and RC receiver capture.** D7 sends 1500 µs pulses for
+8 seconds while the sketch measures them on D8, as if D8 were a receiver
+channel.
+
+```bash
+python -m donkeycar.parts.pins --pwm-pin UNOQ.D7 --hertz 60 --duty 0.09 --time 8 > /dev/null 2>&1 &
+sleep 4
+python -m donkeycar.parts.unoq_bridge rc_attach 8 4 -1
+python -m donkeycar.parts.unoq_bridge get_rc
+wait
+python -m donkeycar.parts.unoq_bridge rc_detach
+```
+
+Expect `0`; then four numbers, the first within 5 of `1500`, the next two `0`,
+and the last under `20`; then `0`.
+
+**6. Failsafe.** This starts pulses on D7 and then says nothing more.
+
+```bash
+python -m donkeycar.parts.unoq_bridge pwm_set 7 60 5898
+sleep 1
+python -m donkeycar.parts.unoq_bridge pin_state 7
+python -m donkeycar.parts.unoq_bridge pwm_stop 7
+```
+
+Expect `0`; then `[5, 0, 60, 0]`, where the second number, the duty, has gone
+to 0; then `0`.
+
+**7. Hardware watchdog.** This hangs the sketch on purpose.
+
+```bash
+python -m donkeycar.parts.unoq_bridge get_stats
+python -m donkeycar.parts.unoq_bridge debug_hang --timeout 1
+sleep 3
+python -m donkeycar.parts.unoq_bridge get_stats
+```
+
+Expect `debug_hang` to print a timeout error, and `boot` to be one higher in
+the second `get_stats` than in the first.
+
+**8. Calibrate and drive.** Find the camera's index first, with the command in
+"Power and the USB camera". Then make a test car:
+
+```bash
+donkey createcar --path ~/mycar-test
+cd ~/mycar-test
+```
+
+Put the settings from "Car configuration" in `~/mycar-test/myconfig.py`, with
+your `CAMERA_INDEX`, and add `MAX_LOOPS = 1200` so that the car stops by itself
+after a minute.
+
+```bash
+donkey calibrate --pwm-pin UNOQ.D2
+```
+
+Type `368`, `307`, `430`, `368`, then `q`. Expect a servo on D2 to centre, turn
+one way, turn the other, and centre again.
+
+```bash
+python manage.py drive
+```
+
+Open `http://<board>:8887/drive` in a browser on your computer. Expect live
+video. Drag the joystick left and right: a servo on D2 should follow. (If it
+doesn't, check `USE_JOYSTICK_AS_DEFAULT = False`.) Click
+**Start Recording**, steer for ten seconds, and stop recording. When the car
+stops, expect `Vehicle executed 1200 steps in` about `60` seconds (under 62).
+
+Copy a few pictures from `~/mycar-test/data/images/` to your computer and
+**look at them**. Expect whole pictures: no torn bands, no green strip.
+
+**9. The ESC. Do this before the car first drives. Not yet run by us.**
+**Prop the car up so that its wheels are off the ground.** Calibrate the
+throttle, put its values in the config, and connect the ESC to D5. Then:
+
+1. Run `python manage.py drive` and give gentle forward throttle from the
+   browser, so that the wheels turn slowly.
+2. In a second `ssh` session, run `pkill -9 -f "manage.py drive"`.
+
+Expect the wheels to stop within about a second. **If they keep turning, do not
+drive this car**: switch off the ESC. It holds its last throttle when the
+signal stops, so look in its manual for a "signal loss" or "failsafe" setting.
