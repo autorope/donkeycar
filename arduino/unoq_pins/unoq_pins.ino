@@ -1,0 +1,519 @@
+/*
+ * unoq_pins - every Arduino UNO Q header pin, served to Linux over the
+ * arduino-router bridge, for donkeycar's UNOQ pin provider (parts/pins.py).
+ *
+ * On the UNO Q the header pins belong to the STM32U585 MCU, not to Linux, so
+ * a Linux program can only reach them by asking this sketch.  It does generic
+ * pin work -- mode, read, write, PWM -- and leaves the meaning of each pin to
+ * the host: which pin is steering, which is throttle, is configuration there.
+ *
+ * Why C++ and not Python: see ARDUINO_UNO_Q_SETUP.md, "Why the sketch is C++
+ * and not Python".  Measurements behind every choice below are in
+ * ARDUINO_UNO_Q_PLAN.md, §7 (task 6.1's pin map and findings F5-F9).
+ *
+ * Pin numbers are the Arduino ones: D0..D13 = 0..13, A0..A5 = 14..19,
+ * D20 (SDA) = 20, D21 (SCL) = 21.  Every one of them can be a digital input or
+ * output; 15 can do PWM (D2, D3, D5..D13, D20, D21).
+ *
+ * Bridge interface.  Each call returns 0 or a negative errno:
+ *   -EINVAL (-22) not a header pin, or a bad mode/level/duty
+ *   -ENODEV (-19) the pin cannot do PWM
+ *   -EPERM  (-1)  the pin is not in the mode this needs (e.g. a write to an
+ *                 input, a duty for a pin with no pwm_set)
+ *   -ERANGE (-34) frequency outside the pin's range (pwm_limits)
+ *   -EBUSY  (-16) the pin's timer is already running another pin at a
+ *                 different frequency
+ *   other         passed through from Zephyr's GPIO or PWM driver
+ *
+ *   pin_mode(pin, mode)            0 input, 1 output starting low,
+ *                                  2 input with pull-up, 3 input with
+ *                                  pull-down, 4 output starting high.  Stops
+ *                                  PWM on the pin first.  Pull-down is refused
+ *                                  on D20/D21, whose board pull-ups beat it.
+ *   digital_write(pin, level)      pin must be an output
+ *   digital_read(pin)              0/1, in any mode (an output reads its pad)
+ *   pwm_set(pin, hz, duty)         start or retime PWM; duty is in 1/65536ths
+ *                                  of the period, 0..65536
+ *   pwm_stop(pin)                  no more pulses; the pin becomes an input
+ *   pwm_limits(pin)                [min_hz, max_hz]
+ *   pin_write_many([pin, value, ...])
+ *                                  value is a level for an output, a duty for
+ *                                  a PWM pin.  Returns [boot, trips, then a
+ *                                  (pin, error) pair per failed write].  The
+ *                                  list must not be empty: the bridge's
+ *                                  MsgPack library refuses an empty array.
+ *   keep_alive()                   [boot, trips]: tells the host-silence
+ *                                  check the host is alive, with nothing to
+ *                                  write
+ *   pin_state(pin)                 [mode, level or duty, hz]; mode as for
+ *                                  pin_mode, or 5 PWM, -1 never set up
+ *   get_stats()                    {boot, uptime_ms, calls, batches,
+ *                                  pin_writes, trips, reset_flags, hang_ms}
+ *   debug_hang()                   never returns: proves the hardware
+ *                                  watchdog resets a hung MCU
+ *
+ * Safety:
+ *   - Host silence.  500 ms with no call sets every PWM pin to duty 0, i.e.
+ *     no pulses: what an ESC sees when a receiver loses signal, and a stopped
+ *     H-bridge.  Digital outputs keep their level.  `trips` counts these, so
+ *     the host knows to resend its values.
+ *   - A hung MCU.  The host-silence check runs in loop(), so it cannot cover
+ *     a hung loop() (F9).  The STM32's independent watchdog does: loop()
+ *     feeds it, and 500 ms without that resets the MCU, which stops all PWM.
+ *   - MCU resets.  `boot` counts boots in a backup register that survives a
+ *     reset (not a power cut).  When it changes, the MCU has lost every pin's
+ *     setup, and the host must redo it.
+ *
+ * Each method's C function is named rpc_<method>, because Zephyr already
+ * has a pwm_set().  All calls run inside loop() (Bridge.provide_safe), so
+ * the handlers, the failsafe and the watchdog feed never race each other,
+ * and a handler that hangs is a hung loop() that the watchdog catches.
+ */
+#include <Arduino_RouterBridge.h>
+#include <errno.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/pwm.h>
+#include <zephyr/dt-bindings/pinctrl/stm32-pinctrl.h>   /* STM32_PORT_SHIFT etc. */
+
+/* Types live above the first function: the Arduino build inserts function
+ * prototypes there, and they mention these. */
+
+using IntList = MsgPack::arr_t<int>;
+using Stats   = MsgPack::map_t<MsgPack::str_t, int>;
+
+enum PinUse : int {
+  MODE_NONE        = -1,  /* never set up since boot */
+  MODE_INPUT       = 0,
+  MODE_OUTPUT_LOW  = 1,
+  MODE_INPUT_PU    = 2,
+  MODE_INPUT_PD    = 3,
+  MODE_OUTPUT_HIGH = 4,
+  MODE_PWM         = 5,
+};
+
+struct PinState {
+  int      mode;    /* PinUse; MODE_OUTPUT_LOW stands for any output */
+  int      value;   /* output level, or PWM duty in 1/65536ths */
+  uint32_t hz;      /* PWM frequency, 0 when not PWM */
+};
+
+struct GpioRef {
+  uint32_t port_addr;   /* GPIO controller register base */
+  uint8_t  pin;         /* pin within the port */
+};
+
+struct PinctrlRef {
+  const struct device *dev;
+  uint32_t pinmux;      /* STM32_PINMUX(): port, line, mode */
+  uint8_t  idx;         /* position in the device's "arduino" pinctrl state */
+};
+
+struct PwmLimits {
+  int min_hz;
+  int max_hz;
+};
+
+/* ---------- tables from the devicetree ---------- */
+
+#define ZU DT_PATH(zephyr_user)
+#define GPIO_REF(node, prop, idx) \
+  { DT_REG_ADDR(DT_GPIO_CTLR_BY_IDX(node, prop, idx)), DT_GPIO_PIN_BY_IDX(node, prop, idx) },
+#define GPIO_SPEC(node, prop, idx) GPIO_DT_SPEC_GET_BY_IDX(node, prop, idx),
+#define PWM_SPEC(node, prop, idx)  PWM_DT_SPEC_GET_BY_IDX(node, idx),
+#define PWM_TIMER(node, prop, idx) DT_REG_ADDR(DT_PARENT(DT_PWMS_CTLR_BY_IDX(node, idx))),
+
+static const GpioRef digital_refs[] = { DT_FOREACH_PROP_ELEM(ZU, digital_pin_gpios, GPIO_REF) };
+static const struct gpio_dt_spec digital_specs[] = { DT_FOREACH_PROP_ELEM(ZU, digital_pin_gpios, GPIO_SPEC) };
+static const GpioRef pwm_refs[] = { DT_FOREACH_PROP_ELEM(ZU, pwm_pin_gpios, GPIO_REF) };
+static const struct pwm_dt_spec pwm_specs[] = { DT_FOREACH_PROP_ELEM(ZU, pwms, PWM_SPEC) };
+static const uint32_t pwm_timers[] = { DT_FOREACH_PROP_ELEM(ZU, pwms, PWM_TIMER) };
+
+/* Every timer's "arduino" pinctrl entries.  The core's analogWrite() picks an
+ * entry by position, and on this board's overlay the order is wrong for TIM1
+ * (D12/D13) and TIM2 (D20/D21), so it routes those to the wrong pad (F5,
+ * arduino/ArduinoCore-zephyr#835).  route_pwm() matches on the pad instead. */
+#define PCTL_ENTRY(node, prop, idx) \
+  { DEVICE_DT_GET(node), DT_PROP(DT_PHANDLE_BY_IDX(node, prop, idx), pinmux), idx },
+#define PCTL_NODE(node) \
+  COND_CODE_1(DT_NODE_HAS_PROP(node, pinctrl_2), (DT_FOREACH_PROP_ELEM(node, pinctrl_2, PCTL_ENTRY)), ())
+static const PinctrlRef pwm_pinctrl[] = { DT_FOREACH_STATUS_OKAY(st_stm32_pwm, PCTL_NODE) };
+
+namespace zephyr { namespace arduino {
+int init_dev_apply_channel_pinctrl(const struct device *dev, size_t state_pin_idx);
+} }
+
+#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+static const int HEADER_PINS = 22;   /* D0..D13, A0..A5, D20, D21 */
+static PinState pins[HEADER_PINS];
+
+/* ---------- registers outside Zephyr's reach ---------- *
+ * The watchdog, reset flags and backup registers, through ST's own CMSIS
+ * definitions (stm32u585xx.h, already included by Zephyr).  Zephyr's watchdog
+ * and hwinfo drivers are not built into the Arduino loader. */
+static const int BKP_BOOT_REG = 31;        /* 0xB007nnnn: boot count */
+static const int BKP_HANG_REG = 30;        /* ms debug_hang() lived */
+static const uint32_t BOOT_MAGIC = 0xB0070000u;
+#define BKPR(n) ((&TAMP->BKP0R)[n])
+
+/* LSI 32 kHz / 32 = 1 kHz ticks; 500 ticks = 500 ms. */
+static const uint32_t WATCHDOG_RELOAD = 500;
+
+/* ---------- state ---------- */
+
+static const uint32_t FAILSAFE_MS = 500;
+static uint32_t last_host_ms = 0;
+static bool     tripped      = false;
+
+static int      boot         = 0;
+static int      reset_flags  = 0;   /* RCC_CSR[31:24] at boot */
+static int      hang_ms      = 0;
+static int      calls        = 0;
+static int      batches      = 0;
+static int      pin_writes   = 0;
+static int      trips        = 0;
+
+/* ---------- pins ---------- */
+
+static bool valid_pin(int n) { return n >= 0 && n < HEADER_PINS && n < COUNT(digital_refs); }
+
+/* D20/D21 are the I2C pins, with pull-ups on the board (F7). */
+static bool board_pullup(int n) { return n == 20 || n == 21; }
+
+static bool is_output(int n) {
+  return pins[n].mode == MODE_OUTPUT_LOW || pins[n].mode == MODE_OUTPUT_HIGH;
+}
+
+/* PWM index for Arduino pin n, or -1. */
+static int pwm_index(int n) {
+  if (!valid_pin(n)) return -1;
+  for (int i = 0; i < COUNT(pwm_refs) && i < COUNT(pwm_specs); i++) {
+    if (pwm_refs[i].port_addr == digital_refs[n].port_addr &&
+        pwm_refs[i].pin == digital_refs[n].pin) return i;
+  }
+  return -1;
+}
+
+/* Route Arduino pin n's pad to its timer, by pad rather than by position. */
+static int route_pwm(int n) {
+  int i = pwm_index(n);
+  if (i < 0) return -ENODEV;
+  uint32_t port = ((digital_refs[n].port_addr & ~0x10000000u) - 0x42020000u) / 0x400u;
+  for (int e = 0; e < COUNT(pwm_pinctrl); e++) {
+    const PinctrlRef &r = pwm_pinctrl[e];
+    if (r.dev == pwm_specs[i].dev &&
+        ((r.pinmux >> STM32_PORT_SHIFT) & STM32_PORT_MASK) == port &&
+        ((r.pinmux >> STM32_LINE_SHIFT) & STM32_LINE_MASK) == digital_refs[n].pin) {
+      return zephyr::arduino::init_dev_apply_channel_pinctrl(r.dev, r.idx);
+    }
+  }
+  return -ENODEV;
+}
+
+/* TIM2..TIM5 have 32-bit counters; TIM1 and TIM8 16-bit (§7.5). */
+static bool timer_is_16bit(uint32_t addr) {
+  uint32_t a = addr & ~0x10000000u;
+  return a == 0x40012C00u /* TIM1 */ || a == 0x40013400u /* TIM8 */;
+}
+
+/* Frequencies a PWM pin can produce, in whole hertz.  The floor is where the
+ * period stops fitting a 16-bit counter: 2.5 MHz / 65536 = 38.1 Hz, so 39 Hz
+ * is the lowest whole number (D5, D7, D11, D12, D13).  32-bit timers go down
+ * to 1 Hz.  The ceiling keeps at least 100 duty steps per period. */
+static PwmLimits pwm_limits_of(int i) {
+  PwmLimits lim = {0, 0};
+  /* The core initialises timers on first use, and an uninitialised one
+   * reports a clock of 0.  Initialising is safe here: every timer's default
+   * pinctrl state is empty, so it takes no pad (route_pwm does that). */
+  if (!device_is_ready(pwm_specs[i].dev) && device_init(pwm_specs[i].dev) < 0) return lim;
+  uint64_t cps = 0;
+  if (pwm_get_cycles_per_sec(pwm_specs[i].dev, pwm_specs[i].channel, &cps) != 0 || cps == 0) {
+    return lim;
+  }
+  lim.min_hz = timer_is_16bit(pwm_timers[i]) ? (int)((cps + 65535) / 65536) : 1;
+  lim.max_hz = (int)(cps / 100);
+  return lim;
+}
+
+static int apply_pwm(int n, uint32_t hz, int duty) {
+  int i = pwm_index(n);
+  uint32_t period_ns = NSEC_PER_SEC / hz;
+  uint32_t pulse_ns  = (uint32_t)(((uint64_t)period_ns * (uint32_t)duty) >> 16);
+  return pwm_set_dt(&pwm_specs[i], period_ns, pulse_ns);
+}
+
+static int configure_gpio(int n, int mode) {
+  gpio_flags_t flags;
+  switch (mode) {
+    case MODE_INPUT:       flags = GPIO_INPUT; break;
+    case MODE_INPUT_PU:    flags = GPIO_INPUT | GPIO_PULL_UP; break;
+    case MODE_INPUT_PD:    flags = GPIO_INPUT | GPIO_PULL_DOWN; break;
+    case MODE_OUTPUT_LOW:  flags = GPIO_OUTPUT_LOW; break;
+    case MODE_OUTPUT_HIGH: flags = GPIO_OUTPUT_HIGH; break;
+    default: return -EINVAL;
+  }
+  /* Configuring the pad as a GPIO also takes it back from a timer. */
+  return gpio_pin_configure(digital_specs[n].port, digital_specs[n].pin, flags);
+}
+
+static void stop_pwm(int n) {
+  int i = pwm_index(n);
+  if (i >= 0) pwm_set_dt(&pwm_specs[i], 0, 0);   /* period 0 disables the channel */
+  configure_gpio(n, MODE_INPUT);
+  pins[n] = {MODE_INPUT, 0, 0};
+}
+
+static int write_one(int n, int value) {
+  if (!valid_pin(n)) return -EINVAL;
+  if (is_output(n)) {
+    if (value != 0 && value != 1) return -EINVAL;
+    int rc = gpio_pin_set_raw(digital_specs[n].port, digital_specs[n].pin, value);
+    if (rc == 0) pins[n].value = value;
+    return rc;
+  }
+  if (pins[n].mode == MODE_PWM) {
+    if (value < 0 || value > 65536) return -EINVAL;
+    int rc = apply_pwm(n, pins[n].hz, value);
+    if (rc == 0) pins[n].value = value;
+    return rc;
+  }
+  return -EPERM;
+}
+
+/* Any call from the host proves it is alive. */
+static void host_seen() {
+  calls++;
+  last_host_ms = millis();
+  tripped = false;
+}
+
+/* ---------- bridge surface ---------- */
+
+int rpc_pin_mode(int n, int mode) {
+  host_seen();
+  if (!valid_pin(n)) return -EINVAL;
+  if (mode < MODE_INPUT || mode > MODE_OUTPUT_HIGH) return -EINVAL;
+  if (mode == MODE_INPUT_PD && board_pullup(n)) return -EINVAL;
+  if (pins[n].mode == MODE_PWM) stop_pwm(n);
+  int rc = configure_gpio(n, mode);
+  if (rc != 0) return rc;
+  pins[n].mode  = mode;
+  pins[n].value = (mode == MODE_OUTPUT_HIGH) ? 1 : 0;
+  pins[n].hz    = 0;
+  if (mode == MODE_OUTPUT_HIGH) pins[n].mode = MODE_OUTPUT_LOW;   /* "an output" */
+  return 0;
+}
+
+int rpc_digital_write(int n, int level) {
+  host_seen();
+  if (!valid_pin(n)) return -EINVAL;
+  if (!is_output(n)) return -EPERM;
+  pin_writes++;
+  return write_one(n, level);
+}
+
+int rpc_digital_read(int n) {
+  host_seen();
+  if (!valid_pin(n)) return -EINVAL;
+  return gpio_pin_get_raw(digital_specs[n].port, digital_specs[n].pin);
+}
+
+int rpc_pwm_set(int n, int hz, int duty) {
+  host_seen();
+  if (!valid_pin(n)) return -EINVAL;
+  int i = pwm_index(n);
+  if (i < 0) return -ENODEV;
+  if (duty < 0 || duty > 65536) return -EINVAL;
+  PwmLimits lim = pwm_limits_of(i);
+  if (hz < lim.min_hz || hz > lim.max_hz) return -ERANGE;
+
+  /* One timer has one period register: a second pin asking for another
+   * frequency would silently retime the first (Zephyr's driver allows it). */
+  for (int k = 0; k < HEADER_PINS; k++) {
+    if (k == n || pins[k].mode != MODE_PWM) continue;
+    int j = pwm_index(k);
+    if (pwm_specs[j].dev == pwm_specs[i].dev && pins[k].hz != (uint32_t)hz) return -EBUSY;
+  }
+
+  bool was_pwm = pins[n].mode == MODE_PWM;
+  if (!was_pwm) {
+    int rc = route_pwm(n);
+    if (rc != 0) return rc;
+  }
+  int rc = apply_pwm(n, (uint32_t)hz, duty);
+  if (rc != 0) {
+    if (!was_pwm) configure_gpio(n, MODE_INPUT);
+    return rc;
+  }
+  pins[n] = {MODE_PWM, duty, (uint32_t)hz};
+  return 0;
+}
+
+int rpc_pwm_stop(int n) {
+  host_seen();
+  if (!valid_pin(n)) return -EINVAL;
+  if (pwm_index(n) < 0) return -ENODEV;
+  if (pins[n].mode == MODE_PWM) stop_pwm(n);
+  return 0;
+}
+
+IntList rpc_pwm_limits(int n) {
+  host_seen();
+  IntList out;
+  int i = pwm_index(n);
+  if (i < 0) {
+    out.push_back(valid_pin(n) ? -ENODEV : -EINVAL);
+    return out;
+  }
+  PwmLimits lim = pwm_limits_of(i);
+  out.push_back(lim.min_hz);
+  out.push_back(lim.max_hz);
+  return out;
+}
+
+IntList rpc_pin_write_many(IntList pv) {
+  host_seen();
+  batches++;
+  IntList out;
+  out.push_back(boot);
+  out.push_back(trips);
+  if (pv.size() % 2 != 0) {
+    out.push_back(-1);           /* no single pin: the batch itself */
+    out.push_back(-EINVAL);
+    return out;
+  }
+  for (size_t k = 0; k + 1 < pv.size(); k += 2) {
+    pin_writes++;
+    int rc = write_one(pv[k], pv[k + 1]);
+    if (rc != 0) {
+      out.push_back(pv[k]);
+      out.push_back(rc);
+    }
+  }
+  return out;
+}
+
+IntList rpc_keep_alive() {
+  host_seen();
+  IntList out;
+  out.push_back(boot);
+  out.push_back(trips);
+  return out;
+}
+
+IntList rpc_pin_state(int n) {
+  host_seen();
+  IntList out;
+  if (!valid_pin(n)) {
+    out.push_back(-EINVAL);
+    return out;
+  }
+  out.push_back(pins[n].mode);
+  out.push_back(pins[n].value);
+  out.push_back((int)pins[n].hz);
+  return out;
+}
+
+Stats rpc_get_stats() {
+  host_seen();
+  Stats s;
+  s["boot"]        = boot;
+  s["uptime_ms"]   = (int)millis();
+  s["calls"]       = calls;
+  s["batches"]     = batches;
+  s["pin_writes"]  = pin_writes;
+  s["trips"]       = trips;
+  s["reset_flags"] = reset_flags;
+  s["hang_ms"]     = hang_ms;
+  return s;
+}
+
+int rpc_debug_hang() {
+  host_seen();
+  uint32_t start = millis();
+  for (;;) {
+    /* Record how long this lived; the next boot reports it as hang_ms. */
+    BKPR(BKP_HANG_REG) = millis() - start;
+  }
+  return 0;
+}
+
+/* ---------- boot, watchdogs ---------- */
+
+/* The backup registers survive a reset.  Writing them needs the PWR and
+ * RTC/TAMP bus clocks and the backup-domain write enable. */
+static void count_boot() {
+  RCC->AHB3ENR |= RCC_AHB3ENR_PWREN;
+  (void)RCC->AHB3ENR;
+  PWR->DBPR    |= PWR_DBPR_DBP;
+  RCC->APB3ENR |= RCC_APB3ENR_RTCAPBEN;
+  (void)RCC->APB3ENR;
+
+  uint32_t v = BKPR(BKP_BOOT_REG);
+  boot = ((v & 0xFFFF0000u) == BOOT_MAGIC) ? (int)(v & 0xFFFFu) + 1 : 1;
+  BKPR(BKP_BOOT_REG) = BOOT_MAGIC | ((uint32_t)boot & 0xFFFFu);
+
+  hang_ms = (int)BKPR(BKP_HANG_REG);
+  BKPR(BKP_HANG_REG) = 0;
+
+  reset_flags = (int)(RCC->CSR >> 24);
+  RCC->CSR |= RCC_CSR_RMVF;    /* clear the flags for next time */
+}
+
+static void start_hardware_watchdog() {
+  IWDG->KR  = 0xCCCC;          /* start (also starts the LSI clock) */
+  IWDG->KR  = 0x5555;          /* unlock PR and RLR */
+  IWDG->PR  = 3;               /* /32 */
+  IWDG->RLR = WATCHDOG_RELOAD;
+  uint32_t t0 = millis();
+  while (IWDG->SR != 0 && millis() - t0 < 100) {}
+  IWDG->KR  = 0xAAAA;          /* reload */
+}
+
+static inline void feed_hardware_watchdog() { IWDG->KR = 0xAAAA; }
+
+/* Host silence: stop every PWM pin's pulses.  Duty 0 keeps the timer and
+ * frequency, so the host's next duty write resumes it. */
+static void check_host_silence() {
+  if (tripped || millis() - last_host_ms <= FAILSAFE_MS) return;
+  tripped = true;
+  /* Count only a trip that stopped pulses, so the host resends its values
+   * only when something actually changed. */
+  bool stopped = false;
+  for (int n = 0; n < HEADER_PINS; n++) {
+    if (pins[n].mode != MODE_PWM || pins[n].value == 0) continue;
+    if (apply_pwm(n, pins[n].hz, 0) == 0) pins[n].value = 0;
+    stopped = true;
+  }
+  if (stopped) trips++;
+}
+
+/* ---------- main ---------- */
+
+void setup() {
+  for (int n = 0; n < HEADER_PINS; n++) pins[n] = {MODE_NONE, 0, 0};
+  count_boot();
+
+  Bridge.begin();
+  Bridge.provide_safe("pin_mode",       rpc_pin_mode);
+  Bridge.provide_safe("digital_write",  rpc_digital_write);
+  Bridge.provide_safe("digital_read",   rpc_digital_read);
+  Bridge.provide_safe("pwm_set",        rpc_pwm_set);
+  Bridge.provide_safe("pwm_stop",       rpc_pwm_stop);
+  Bridge.provide_safe("pwm_limits",     rpc_pwm_limits);
+  Bridge.provide_safe("pin_write_many", rpc_pin_write_many);
+  Bridge.provide_safe("keep_alive",     rpc_keep_alive);
+  Bridge.provide_safe("pin_state",      rpc_pin_state);
+  Bridge.provide_safe("get_stats",      rpc_get_stats);
+  Bridge.provide_safe("debug_hang",     rpc_debug_hang);
+
+  last_host_ms = millis();
+  start_hardware_watchdog();
+}
+
+void loop() {
+  feed_hardware_watchdog();
+  check_host_silence();
+  /* No delay: after loop() the bridge's hook serves one waiting call, or
+   * sleeps 1 ms if there is none. */
+}

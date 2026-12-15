@@ -28,6 +28,7 @@ Typical use, against the unoq_rc_hat sketch in arduino/:
 
 """
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import json
 import logging
 import socket
 import threading
@@ -365,7 +366,15 @@ def reset_shared_bridges() -> None:
 #   python -m donkeycar.parts.unoq_bridge --listen rc_input --seconds 3
 #
 def _coerce(value: str) -> Any:
-    """CLI args arrive as strings; send numbers as numbers."""
+    """
+    CLI args arrive as strings; send numbers as numbers, and a JSON list such
+    as [2,32768,5,32768] as a list (pin_write_many takes one).
+    """
+    if value.startswith("["):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
     try:
         return int(value)
     except ValueError:
@@ -388,7 +397,8 @@ if __name__ == "__main__":
     parser.add_argument("method", nargs="?",
                         help="method to call, e.g. get_last_pulse or set_pulse")
     parser.add_argument("params", nargs="*",
-                        help="arguments to the method, e.g. 1500 1500")
+                        help="arguments to the method, e.g. 1500 1500, or a "
+                             "JSON list such as [2,32768]")
     parser.add_argument("-a", "--address", default=DEFAULT_ADDRESS,
                         help=f"router address (default {DEFAULT_ADDRESS})")
     parser.add_argument("-l", "--listen", default=None,

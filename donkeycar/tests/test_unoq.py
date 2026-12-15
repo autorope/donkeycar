@@ -531,6 +531,8 @@ def test_parts_and_shared_bridge_share_one_connection(monkeypatch):
     ("1500", 1500), ("-1", -1), ("0", 0),
     ("1.5", 1.5), ("-0.25", -0.25),
     ("rc_input", "rc_input"), ("", ""),
+    ("[2,32768,5,0]", [2, 32768, 5, 0]), ("[]", []),
+    ("[not json", "[not json"),
 ])
 def test_cli_coerces_numeric_arguments(given, expected):
     """

@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 15 / 29 tasks.**
+**IN PROGRESS — 16 / 29 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓░░░░░░░░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓░░░░░░░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -562,8 +562,9 @@ Proposed; each needs Ed's sign-off before the commit that depends on it.
   duty 0 (no pulses) and flags it as tripped. It cannot know which pin is the
   throttle, so it cannot "neutralise throttle, keep steering" as `unoq_rc_hat`
   does. No pulse is what a receiver produces on signal loss, which a car ESC
-  treats as stop, and duty 0 stops an H-bridge motor; a steering servo goes
-  limp. Digital outputs are left as they are (an H-bridge direction pin is
+  treats as stop, and duty 0 stops an H-bridge motor. A steering servo may
+  go limp or hold its last position, depending on its firmware: Ed's servos
+  hold (F14). Digital outputs are left as they are (an H-bridge direction pin is
   harmless once its duty pin is 0). *Must be verified against Ed's actual
   ESC*, since signal-loss behaviour is ESC firmware.
 - **Decision 5. Pin writes never block; one writer thread per bridge sends
@@ -580,9 +581,9 @@ Proposed; each needs Ed's sign-off before the commit that depends on it.
     share one call, as `UnoQRcHatDriver` does today.
   - **Self-paced.** The next batch is not sent until the previous reply
     arrives, so commands cannot queue up in the router and go stale.
-  - **Keep-alive.** If nothing has been sent for 100 ms, it sends an empty
-    batch so the Decision 4 watchdog does not trip on a car holding a steady
-    throttle.
+  - **Keep-alive.** If nothing has been sent for 100 ms, it calls
+    `keep_alive()` so the Decision 4 watchdog does not trip on a car holding
+    a steady throttle. (Not an empty batch: the bridge cannot send one, F10.)
 
   So the drive loop's rate never depends on the bridge, at 20 Hz, 30 Hz
   (common with `path_follow`) or higher, whether or not the drive-train part
@@ -602,8 +603,11 @@ Proposed; each needs Ed's sign-off before the commit that depends on it.
     that pin's next `output()` / `duty_cycle()`. A batch-wide failure
     (timeout, closed bridge) is raised from the next write to every pin in
     that batch.
-  - **MCU resets are noticed.** Each reply carries the sketch's boot counter.
-    If it changes, the MCU has restarted and lost its pin setup; the writer
+  - **MCU resets are noticed.** Each `pin_write_many` and `keep_alive` reply
+    starts `[boot, trips]`: the sketch's boot counter, then its count of
+    Decision 4 trips. If `trips` changes, the MCU zeroed the PWM pins and the
+    writer resends current values. If `boot` changes, the MCU has restarted
+    and lost its pin setup; the writer
     logs a warning, re-applies every started pin's mode and frequency, then
     resends current values. Without this, a reset would leave the car
     stopped while Python believed it was driving.
@@ -614,9 +618,9 @@ Proposed; each needs Ed's sign-off before the commit that depends on it.
   line that asked for it, and a pin is never in the writer's table unless the
   MCU accepted it. Notifications are not used for writes at all.
 
-  Unverified until 6.3: whether `Arduino_RouterBridge` accepts a
-  variable-length array as a provided function's argument. If not, the batch
-  is sent as one packed byte string with a fixed record per pin.
+  Settled in 6.3: `Arduino_RouterBridge` accepts a variable-length array
+  argument, so the batch is a flat `[pin, value, pin, value, ...]` list, not
+  packed bytes. It cannot be empty (F10).
 - **Decision 7. Edge input is pushed in batches.** For `InputPin.start(on_input,
   edge)` the sketch counts matching edges in its interrupt and pushes
   `pin_edges(pin, count, level)` every 10 ms when non-zero; the host calls
@@ -647,9 +651,12 @@ Proposed; each needs Ed's sign-off before the commit that depends on it.
   `min_hz` on `UnoQPwmPin` (Decision 10) lets the provider refuse first,
   with a message that says why. All 15 PWM pins handle donkeycar's 60 Hz.
   Timers are shared (§7.5), so two pins on one timer can only run at one
-  frequency, as on a PCA9685. What the Zephyr driver does when a second
-  channel asks for a different period is not yet measured; 6.3 finds out,
-  and the sketch refuses the mismatch if the driver does not.
+  frequency, as on a PCA9685. The Zephyr driver does not guard this: it
+  writes the timer's one period register for any channel, so a second pin
+  would silently retime the first (F11). The sketch therefore refuses it with
+  `-16` (`-EBUSY`). Because pins.py takes a whole-number frequency, the
+  16-bit pins' lowest *usable* frequency is **39 Hz**, and that is the
+  `min_hz` the sketch (`pwm_limits`) and the enum report.
 
 - **Decision 10. Enums name what each pin can do.** `pins.py` gets three `StrEnum`s
   (Python ≥ 3.12 is already required), `UnoQInputPin`, `UnoQOutputPin` and
@@ -750,7 +757,42 @@ analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
   Decision 4 watchdog runs in the sketch's `loop()`, so a hung MCU never
   runs it, and the timers keep emitting the last pulse. Task 6.3 therefore
   also arms the STM32's independent hardware watchdog, so a hung MCU resets
-  and its pins go idle.
+  and its pins go idle. Measured: a deliberately hung `loop()`
+  (`debug_hang`) lived 497 ms, then the MCU reset with the watchdog's reset
+  flag set and came back with every pin unconfigured.
+- **F10. The bridge cannot send an empty list.** The MsgPack library under
+  `Arduino_RouterBridge` refuses to decode a zero-length array into a vector
+  (`MsgPack/Unpacker.h`, `unpackArrayContainerArray`: "array size
+  mismatch"), so `pin_write_many([])` fails with "Wrong type parameter in
+  position: 0". Non-empty lists of any length work. The keep-alive is
+  therefore its own call, `keep_alive()`.
+- **F11. Pins sharing a timer silently retime each other in Zephyr.**
+  `pwm_stm32_set_cycles()` (`drivers/pwm/pwm_stm32.c`) sets the timer's
+  auto-reload register for whichever channel is written, with no check on
+  the others, so D20 at 50 Hz would change D2's 60 Hz too. The sketch keeps
+  each pin's frequency and refuses a mismatch on a shared timer (`-16`).
+  Measured: with D2 at 60 Hz, D20 at 50 Hz is refused and at 60 Hz
+  accepted; D2 can be retimed once D20 is stopped.
+- **F12. The core initialises PWM timers lazily.** Until a pin on a timer
+  has been routed, the timer is not initialised and
+  `pwm_get_cycles_per_sec()` returns 0 *with success*. The sketch
+  initialises the timer itself (`device_init`) before reading its clock.
+  That takes no pad, because every timer's default pinctrl state in the
+  overlay is empty.
+- **F13. Serving calls inside `loop()` costs ~2 ms per round trip.** The
+  sketch uses `Bridge.provide_safe`, so every handler runs in `loop()`, not
+  on the bridge's own thread. Handlers, failsafe and watchdog then never
+  race, and a hung handler is a hung `loop()` the watchdog catches. Cost:
+  ~7.7 ms per round trip (130 `pin_write_many`/s), against 5.8 ms with
+  `provide`. Still far more than a 30 Hz loop needs; 6.5's target of
+  ~170 calls/s becomes ~130/s.
+- **F14. Ed's servos hold position on signal loss.** After `kill -9` of the
+  host, the sketch stopped the pulses within 0.5 s (verified with D7's
+  pulses read on D8 through a jumper: high in 24 of 300 samples while
+  running, 0 of 300 after the kill), but the servo horns stayed stiff. That
+  is the servos' own signal-loss behaviour, which a sketch cannot change.
+  Steering therefore holds its last angle on a host crash; throttle depends
+  on the ESC, still to be checked in 6.10.
 
 ### 7.4 Tasks
 
@@ -777,23 +819,38 @@ another on D5 (or the car's ESC), and one jumper wire.
       pass on the Mac and on the board, two of them new; mypy clean. Also
       checked against the real router: same connection twice, a fresh one
       after a reset.)
-- [ ] **6.3** Write `arduino/unoq_pins/`: `pin_mode`, `digital_write`,
+- [x] **6.3** Write `arduino/unoq_pins/`: `pin_mode`, `digital_write`,
       `digital_read`, `pwm_set(pin, frequency_hz, duty)`, `pwm_stop`,
       `pin_write_many` (Decision 5) with a boot counter in every reply
       (Decision 6), `get_stats` (calls received, pins written, boot counter,
-      watchdog trips), pad-matched PWM routing (F5), EXTI release (F6), the
-      STM32 independent watchdog (F9), the Decision 9 limits table, and the Decision 4 watchdog. Edges and RC come later.
+      watchdog trips), pad-matched PWM routing (F5), the STM32 independent
+      watchdog (F9), the Decision 9 limits table, and the Decision 4
+      watchdog. Edges and RC come later. (EXTI release, F6, moved to 6.4,
+      the first code to arm an edge interrupt.)
       *Verify:* flash it; with `python -m donkeycar.parts.unoq_bridge`, a
-      servo on D2 and D5 tracks `pwm_set` at 60 Hz; `pwm_set` on D3 at 60 Hz
-      is refused; a jumper D7→D8 reads back what `digital_write` set; killing
-      the host leaves the servos limp within ~0.5 s; a deliberately hung
-      `loop()` (a debug call) resets the MCU via the hardware watchdog; `pin_write_many` sets
-      D2, D5 and D7 in one call; the reply carries a boot counter that goes
-      up after the MCU is reset. Whether a variable-length array argument
-      works, or the packed-bytes form was needed, is recorded as a finding
-      (Decision 6).
+      servo on D2 and D5 tracks `pwm_set` at 60 Hz; `pwm_set` on D5 at 38 Hz
+      is refused (corrected: this said D3 at 60 Hz, but D3 is on a 32-bit
+      timer with no floor); a jumper D7→D8 reads back what `digital_write`
+      set; killing the host stops the PWM pulses within ~0.5 s; a
+      deliberately hung `loop()` (a debug call) resets the MCU via the
+      hardware watchdog; `pin_write_many` sets D2, D5 and D7 in one call; the
+      reply carries a boot counter that goes up after the MCU is reset.
+      Whether a variable-length array argument works, or the packed-bytes
+      form was needed, is recorded as a finding (Decision 6).
+      (Done 2026-12-15, on `arduino:zephyr` 1.1.0. Also added `keep_alive`,
+      `pwm_limits`, `pin_state` and `debug_hang`, and a trip count in every
+      batch reply. Servos on D2 and D5 swept with `pwm_set` and moved
+      together with one `pin_write_many` that also set D7; D8 read back every
+      D7 level. D5 refused 38 Hz and took 39; the shared-timer mismatch was
+      refused (F11). Killing the host stopped the pulses (F14: the servos
+      themselves hold position). `debug_hang` reset the MCU after 497 ms;
+      the boot counter went 3 → 4, and it also survives reflashing.
+      Variable-length arrays work, but an empty one does not (F10). The CLI
+      now takes a JSON list argument, e.g. `pin_write_many [2,5898]`.
+      Tests pass on the Mac and the board.)
 - [ ] **6.4** Add edge watching to the sketch (Decision 7): `watch_edges(pin,
-      edge)`, `unwatch_edges(pin)`, batched `pin_edges` notifications.
+      edge)`, `unwatch_edges(pin)`, batched `pin_edges` notifications, and
+      releasing the EXTI line on unwatch (F6).
       *Verify:* jumper D7→D8, toggle D7 N times from the CLI, and
       `--listen pin_edges` reports N edges.
 - [ ] **6.5** Add the writer thread (Decisions 5 and 6) to the shared bridge
@@ -805,7 +862,7 @@ another on D5 (or the car's ESC), and one jumper wire.
       *Verify:* tests pass on Mac and board; on the board, writing D2, D5 and
       D7 from three threads in a tight loop for 10 s, the sketch's
       `get_stats` shows far fewer `pin_write_many` calls than writes (at most
-      one per round trip, ~170/s), and the servos follow; resetting
+      one per round trip, ~130/s, F13), and the servos follow; resetting
       the MCU mid-run (reflash the sketch) logs the reset and the servos
       resume.
 - [ ] **6.6** Add `PinProvider.UNOQ` and `OutputPinUnoQ` to `pins.py`, with
