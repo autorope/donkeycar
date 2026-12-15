@@ -20,10 +20,10 @@ depends on nothing but msgpack:
 Registering a handler so the MCU can push to us is `$/register`, which is the
 router's own convention.
 
-Typical use, against the unoq_rc_hat sketch in arduino/:
+Typical use, against the unoq_pins sketch in arduino/:
 
     bridge = UnoQBridge()
-    bridge.call("set_pulse", 1500, 1500)
+    bridge.call("pin_mode", 7, 1)
     bridge.provide("rc_input", lambda st, th, mode: ...)
 
 """
@@ -781,8 +781,8 @@ def shared_pin_writer(address: str = DEFAULT_ADDRESS) -> UnoQPinWriter:
 #
 # Talking to the MCU from a shell, for bring-up and field debugging:
 #
-#   python -m donkeycar.parts.unoq_bridge get_last_pulse
-#   python -m donkeycar.parts.unoq_bridge set_pulse 1500 1500
+#   python -m donkeycar.parts.unoq_bridge get_stats
+#   python -m donkeycar.parts.unoq_bridge pin_state 7
 #   python -m donkeycar.parts.unoq_bridge --listen rc_input --seconds 3
 #
 def _coerce(value: str) -> Any:
@@ -813,11 +813,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Call a method the Arduino UNO Q's MCU provides, or watch "
                     "for values it pushes. Requires the arduino-router service "
-                    "and a sketch such as arduino/unoq_rc_hat/.")
+                    "and a sketch such as arduino/unoq_pins/.")
     parser.add_argument("method", nargs="?",
-                        help="method to call, e.g. get_last_pulse or set_pulse")
+                        help="method to call, e.g. get_stats or pin_state")
     parser.add_argument("params", nargs="*",
-                        help="arguments to the method, e.g. 1500 1500, or a "
+                        help="arguments to the method, e.g. 7 1, or a "
                              "JSON list such as [2,32768]")
     parser.add_argument("-a", "--address", default=DEFAULT_ADDRESS,
                         help=f"router address (default {DEFAULT_ADDRESS})")

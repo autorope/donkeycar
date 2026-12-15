@@ -16,8 +16,9 @@ from donkeycar.parts.unoq_bridge import (  # noqa: E402
     UnoQBridge, UnoQBridgeError, DEFAULT_ADDRESS, _coerce, shared_bridge,
 )
 from donkeycar.parts.unoq import (  # noqa: E402
-    UnoQRcHatDriver, UnoQRcHatController, reset_shared_bridges,
+    UnoQRcHatController, reset_shared_bridges,
 )
+from .unoq_fake import wait_until  # noqa: E402
 
 
 class FakeSocket:
@@ -249,12 +250,16 @@ def test_context_manager_closes():
 
 
 #
-# ----- the drive train -----
+# ----- the dri#
+# ----- the RC controller -----
 #
+MCU = {"keep_alive": lambda: [1, 0], "rc_attach": lambda st, th, mode: 0,
+       "rc_detach": lambda: 0}
+
+
 def cfg_stub(**over):
     c = types.SimpleNamespace(
         UNOQ_BRIDGE_ADDRESS=DEFAULT_ADDRESS,
-        UNOQ_STEERING_MID=1500,
         UNOQ_MAX_FORWARD=2000,
         UNOQ_STOPPED_PWM=1500,
         UNOQ_MAX_REVERSE=1000,
@@ -265,79 +270,73 @@ def cfg_stub(**over):
 
 
 @pytest.fixture
-def driver_pair():
-    sock = FakeSocket({"set_pulse": lambda st, th: 0})
-    b = make_bridge(sock)
-    d = UnoQRcHatDriver(cfg_stub(), bridge=b)
-    yield d, sock
-    b.close()
-
-
-def test_driver_neutralises_on_construction(driver_pair):
-    """A car must not inherit a throttle from whatever ran before."""
-    d, sock = driver_pair
-    assert sock.requests_for("set_pulse")[0][3] == [1500, 1500]
-
-
-def test_driver_sends_one_call_for_both_channels(driver_pair):
-    d, sock = driver_pair
-    before = len(sock.requests_for("set_pulse"))
-    d.run(0.5, 0.5)
-    assert len(sock.requests_for("set_pulse")) == before + 1
-
-
-@pytest.mark.parametrize("throttle,expected", [
-    (0.0, 1500), (1.0, 2000), (-1.0, 1000), (0.5, 1750), (-0.5, 1250),
-])
-def test_driver_maps_throttle_to_pulse(driver_pair, throttle, expected):
-    d, sock = driver_pair
-    d.run(0.0, throttle)
-    assert sock.requests_for("set_pulse")[-1][3][1] == expected
-
-
-@pytest.mark.parametrize("steering,expected", [
-    (0.0, 1500), (1.0, 2250), (-1.0, 750),
-])
-def test_driver_maps_steering_to_pulse(driver_pair, steering, expected):
-    d, sock = driver_pair
-    d.run(steering, 0.0)
-    assert sock.requests_for("set_pulse")[-1][3][0] == expected
-
-
-@pytest.mark.parametrize("value", [2.0, -2.0, 99.0])
-def test_driver_clamps_out_of_range_input(driver_pair, value):
-    d, sock = driver_pair
-    d.run(value, value)
-    st, th = sock.requests_for("set_pulse")[-1][3]
-    assert 500 <= st <= 2500 and 500 <= th <= 2500
-
-
-def test_driver_survives_a_dead_bridge():
-    """A failed send must be logged, not raised into the drive loop."""
-    sock = FakeSocket({"set_pulse": lambda st, th: 0})
-    b = make_bridge(sock)
-    d = UnoQRcHatDriver(cfg_stub(), bridge=b)
-    b.close()
-    d.run(0.5, 0.5)          # must not raise
-    d.shutdown()             # nor here
-
-
-def test_driver_stops_the_car_on_shutdown(driver_pair):
-    d, sock = driver_pair
-    d.run(0.0, 1.0)
-    d.shutdown()
-    assert sock.requests_for("set_pulse")[-1][3] == [1500, 1500]
-
-
-#
-# ----- the RC controller -----
-#
-@pytest.fixture
 def controller_pair():
-    sock = FakeSocket()
+    sock = FakeSocket(dict(MCU))
     b = make_bridge(sock)
     c = UnoQRcHatController(cfg_stub(), bridge=b)
     yield c, sock
+    c.shutdown()
+    b.close()
+
+
+def test_controller_turns_on_capture_for_the_default_pins(controller_pair):
+    """D3, D4 and D6: where the old unoq_rc_hat sketch read a receiver."""
+    c, sock = controller_pair
+    assert sock.requests_for("rc_attach")[0][3] == [3, 4, 6]
+
+
+def test_controller_capture_pins_come_from_config():
+    sock = FakeSocket(dict(MCU))
+    b = make_bridge(sock)
+    c = UnoQRcHatController(cfg_stub(UNOQ_RC_STEERING_PIN="UNOQ.A0",
+                                     UNOQ_RC_THROTTLE_PIN="UNOQ.D12",
+                                     UNOQ_RC_MODE_PIN=None), bridge=b)
+    assert sock.requests_for("rc_attach")[0][3] == [14, 12, -1]
+    c.shutdown()
+    b.close()
+
+
+@pytest.mark.parametrize("over,message", [
+    ({"UNOQ_RC_STEERING_PIN": "UNOQ.D22"}, "Valid: D0"),
+    ({"UNOQ_RC_STEERING_PIN": "RPI_GPIO.BOARD.3"}, "must be a UNOQ pin"),
+    ({"UNOQ_RC_THROTTLE_PIN": None}, "must name a pin"),
+    ({"UNOQ_RC_MODE_PIN": "UNOQ.D3"}, "must differ"),
+])
+def test_controller_refuses_bad_pin_config_before_any_bridge_traffic(over, message):
+    sock = FakeSocket(dict(MCU))
+    b = make_bridge(sock)
+    with pytest.raises(ValueError) as e:
+        UnoQRcHatController(cfg_stub(**over), bridge=b)
+    assert message in str(e.value)
+    assert sock.sent == []
+    b.close()
+
+
+def test_controller_explains_a_taken_interrupt_line():
+    sock = FakeSocket(dict(MCU, rc_attach=lambda st, th, mode: -16))
+    b = make_bridge(sock)
+    with pytest.raises(RuntimeError) as e:
+        UnoQRcHatController(cfg_stub(), bridge=b)
+    assert "interrupt line" in str(e.value)
+    assert sock.requests_for("$/unregister")      # rc_input given back
+    b.close()
+
+
+def test_controller_shutdown_stops_capture(controller_pair):
+    c, sock = controller_pair
+    c.shutdown()
+    assert len(sock.requests_for("rc_detach")) == 1
+    assert sock.requests_for("$/unregister")
+
+
+def test_controller_turns_capture_on_again_after_an_mcu_reset():
+    boot = [1]
+    sock = FakeSocket(dict(MCU, keep_alive=lambda: [boot[0], 0]))
+    b = make_bridge(sock)
+    c = UnoQRcHatController(cfg_stub(), bridge=b)
+    boot[0] = 2
+    assert wait_until(lambda: len(sock.requests_for("rc_attach")) == 2)
+    c.shutdown()
     b.close()
 
 
@@ -399,48 +398,49 @@ def test_controller_survives_a_garbled_frame(controller_pair):
 
 
 def test_controller_polling_fallback_parses_get_rc():
-    sock = FakeSocket({"get_rc": lambda: "2000, 1000, 1500, 12"})
+    sock = FakeSocket(dict(MCU, get_rc=lambda: "2000, 1000, 1500, 12"))
     b = make_bridge(sock)
     c = UnoQRcHatController(cfg_stub(UNOQ_RC_POLL=True), bridge=b)
     c.read_rc()
     assert c.angle == pytest.approx(1.0, abs=0.01)
     assert c.throttle == pytest.approx(-1.0, abs=0.01)
+    c.shutdown()
     b.close()
 
 
 def test_controller_polling_ignores_a_short_reply():
-    sock = FakeSocket({"get_rc": lambda: "garbage"})
+    sock = FakeSocket(dict(MCU, get_rc=lambda: "garbage"))
     b = make_bridge(sock)
     c = UnoQRcHatController(cfg_stub(UNOQ_RC_POLL=True), bridge=b)
     c.read_rc()
     assert c.angle == 0.0
+    c.shutdown()
     b.close()
 
 
 #
 # ----- one connection shared by both parts -----
 #
-def test_both_parts_share_one_connection(monkeypatch):
+def test_controller_and_pins_share_one_connection(monkeypatch):
     """
-    A car uses the driver and the controller together.  Opening two
-    connections to the router for that would be wasteful and confusing.
+    A car uses UNOQ pins for its servo and ESC and the controller for its
+    receiver.  Opening two connections to the router for that would be
+    wasteful and confusing; one pin writer serves both, too.
     """
     import donkeycar.parts.unoq_bridge as unoq_bridge
     opened = []
 
     def fake_bridge(address):
-        sock = FakeSocket({"set_pulse": lambda st, th: 0})
-        b = make_bridge(sock)
+        b = make_bridge(FakeSocket(dict(MCU)))
         opened.append(b)
         return b
 
     monkeypatch.setattr(unoq_bridge, "UnoQBridge", fake_bridge)
     reset_shared_bridges()
     try:
-        cfg = cfg_stub()
-        d = UnoQRcHatDriver(cfg)
-        c = UnoQRcHatController(cfg)
-        assert d.bridge is c.bridge
+        c = UnoQRcHatController(cfg_stub())
+        assert c.bridge is shared_bridge()
+        assert c.writer is unoq_bridge.shared_pin_writer()
         assert len(opened) == 1
     finally:
         reset_shared_bridges()
@@ -451,27 +451,28 @@ def test_reset_shared_bridges_closes_and_forgets(monkeypatch):
     socks = []
 
     def fake_bridge(address):
-        sock = FakeSocket({"set_pulse": lambda st, th: 0})
+        sock = FakeSocket(dict(MCU))
         socks.append(sock)
         return make_bridge(sock)
 
     monkeypatch.setattr(unoq_bridge, "UnoQBridge", fake_bridge)
     reset_shared_bridges()
-    UnoQRcHatDriver(cfg_stub())
+    UnoQRcHatController(cfg_stub())
     reset_shared_bridges()
     assert socks[0].closed
-    UnoQRcHatDriver(cfg_stub())
+    UnoQRcHatController(cfg_stub())
     assert len(socks) == 2      # a fresh connection after a reset
     reset_shared_bridges()
 
 
 def test_an_explicit_bridge_bypasses_the_cache():
-    sock = FakeSocket({"set_pulse": lambda st, th: 0})
+    sock = FakeSocket(dict(MCU))
     b = make_bridge(sock)
-    d = UnoQRcHatDriver(cfg_stub(), bridge=b)
-    assert d.bridge is b
+    c = UnoQRcHatController(cfg_stub(), bridge=b)
+    assert c.bridge is b
     import donkeycar.parts.unoq_bridge as unoq_bridge
-    assert unoq_bridge._shared == {}
+    assert unoq_bridge._shared == {} and unoq_bridge._writers == {}
+    c.shutdown()
     b.close()
 
 
@@ -510,15 +511,15 @@ def test_parts_and_shared_bridge_share_one_connection(monkeypatch):
     opened = []
 
     def fake_bridge(address):
-        b = make_bridge(FakeSocket({"set_pulse": lambda st, th: 0}))
+        b = make_bridge(FakeSocket(dict(MCU)))
         opened.append(b)
         return b
 
     monkeypatch.setattr(unoq_bridge, "UnoQBridge", fake_bridge)
     reset_shared_bridges()
     try:
-        d = UnoQRcHatDriver(cfg_stub())
-        assert shared_bridge() is d.bridge
+        c = UnoQRcHatController(cfg_stub())
+        assert shared_bridge() is c.bridge
         assert len(opened) == 1
     finally:
         reset_shared_bridges()
@@ -536,7 +537,7 @@ def test_parts_and_shared_bridge_share_one_connection(monkeypatch):
 ])
 def test_cli_coerces_numeric_arguments(given, expected):
     """
-    Shell arguments arrive as strings, but set_pulse needs numbers -- sending
+    Shell arguments arrive as strings, but pin_mode needs numbers -- sending
     "1500" instead of 1500 would be a type error at the MCU.
     """
     result = _coerce(given)

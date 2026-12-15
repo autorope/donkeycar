@@ -69,8 +69,8 @@ unoq = [
     # I2C device on it is reachable from here and adafruit-platformdetect does
     # not recognise the board at all -- `import board` raises, which is what
     # every adafruit-circuitpython-* driver needs.  The MCU drives the servo
-    # and ESC directly instead; see donkeycar/parts/unoq.py and
-    # arduino/unoq_rc_hat/.
+    # and ESC directly instead, as UNOQ pins; see donkeycar/parts/pins.py and
+    # arduino/unoq_pins/.
     #
     # msgpack is for talking MsgPack-RPC to arduino-router, which is how we
     # reach the MCU.  Arduino's own client for this ships only inside App

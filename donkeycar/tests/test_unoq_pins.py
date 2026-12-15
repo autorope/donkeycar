@@ -500,3 +500,48 @@ def test_an_mcu_reset_sets_the_input_and_its_edges_up_again(writer, listener, mc
     import time
     time.sleep(0.15)
     assert mcu.named("pin_write_many") == []    # an input is never written
+
+
+#
+# ----- an L298N motor on UNOQ pins -----
+#
+def test_reversing_an_l298n_never_drives_both_directions(mcu):
+    """
+    The motor part sets one direction pin LOW, then the other HIGH, from the
+    drive loop, while the writer sends from its own thread.  When the writer
+    catches it half way, the MCU must see both LOW (coasting), never both
+    HIGH.
+    """
+    import time
+    from donkeycar.parts.actuator import L298N_HBridge_3pin
+    states = []
+
+    class SlowOutputPin(OutputPinUnoQ):
+        """Gives the writer time to send between the part's pin writes."""
+        def output(self, state):
+            super().output(state)
+            time.sleep(0.003)
+
+    real_call = mcu.call
+
+    def call(method, *params, **kw):
+        result = real_call(method, *params, **kw)
+        if method == "pin_write_many":
+            states.append((mcu.values.get(15), mcu.values.get(16)))
+        return result
+
+    mcu.call = call
+    writer = UnoQPinWriter(mcu)
+    try:
+        motor = L298N_HBridge_3pin(
+            SlowOutputPin(UnoQOutputPin.A1, writer),
+            SlowOutputPin(UnoQOutputPin.A2, writer),
+            PwmPinUnoQ(UnoQPwmPin.D9, writer=writer))
+        for i in range(60):
+            motor.run(0.6 if i % 2 else -0.6)
+        assert wait_until(lambda: states[-1] == (1, 0))
+    finally:
+        writer.close()
+    assert (1, 1) not in states
+    assert (0, 1) in states
+    assert states.count((0, 0)) > 10        # the writer did send half way

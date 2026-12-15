@@ -46,6 +46,15 @@
  *   keep_alive()                   [boot, trips]: tells the host-silence
  *                                  check the host is alive, with nothing to
  *                                  write
+ *   rc_attach(st, th, mode)        measure RC receiver pulses on three pins
+ *                                  (mode -1 for none) and push them as
+ *                                  rc_input (below).  The pins become inputs
+ *                                  without pull, and their EXTI lines are
+ *                                  taken as by watch_edges.
+ *   rc_detach()                    stop measuring
+ *   get_rc()                       "st, th, mode, age_ms", for polling: the
+ *                                  same widths rc_input pushes, and how old
+ *                                  the newest is
  *   watch_edges(pin, edge)         count edges on an input pin: 1 rising,
  *                                  2 falling, 3 both.  The counts are pushed
  *                                  as pin_edges (below).  Only one pin per
@@ -54,10 +63,10 @@
  *   unwatch_edges(pin)             stop, pushing any edges still counted
  *   pin_state(pin)                 [mode, level or duty, hz, edge]; mode as
  *                                  for pin_mode, or 5 PWM, -1 never set up;
- *                                  edge as for watch_edges, 0 not watched
+ *                                  edge as for watch_edges, 4 RC, 0 neither
  *   get_stats()                    {boot, uptime_ms, calls, batches,
  *                                  pin_writes, trips, reset_flags, hang_ms,
- *                                  edges, edge_pushes}
+ *                                  edges, edge_pushes, rc_pushes}
  *   debug_hang()                   never returns: proves the hardware
  *                                  watchdog resets a hung MCU
  *
@@ -68,6 +77,13 @@
  *                                  between pushes; but the host learns of
  *                                  them up to ~10 ms (plus a round trip)
  *                                  late, so this is for counting, not timing.
+ *   rc_input(st_us, th_us, mode_us)
+ *                                  every 25 ms while rc_attach is on: the
+ *                                  last pulse width on each RC pin, measured
+ *                                  here in the interrupt, or 0 if that pin
+ *                                  has had no valid pulse for 100 ms.  Timing
+ *                                  a 1-2 ms pulse needs the MCU; the host is
+ *                                  a round trip away.
  *
  * Safety:
  *   - Host silence.  500 ms with no call sets every PWM pin to duty 0, i.e.
@@ -118,8 +134,12 @@ struct PinState {
  * to it and casts back to the EdgeWatch. */
 struct EdgeWatch {
   struct gpio_callback cb;
-  int      edge;     /* 0 not watched, 1 rising, 2 falling, 3 both */
+  int      edge;     /* 0 not watched, 1 rising, 2 falling, 3 both, 4 RC */
+  int      n;        /* Arduino pin number */
   atomic_t count;    /* edges since the last push */
+  volatile uint32_t rc_rise;    /* RC: micros() at the last rising edge */
+  volatile uint32_t rc_width;   /* RC: last valid pulse, us */
+  volatile uint32_t rc_stamp;   /* RC: millis() when it was measured */
 };
 
 struct GpioRef {
@@ -199,6 +219,15 @@ static int      batches      = 0;
 static int      pin_writes   = 0;
 static int      trips        = 0;
 static int      edges        = 0;   /* edges pushed to the host, in total */
+static int      rc_pushes    = 0;   /* rc_input notifications sent */
+
+/* RC receiver pins: steering, throttle, mode; -1 when not attached. */
+static int rc_pins[3] = {-1, -1, -1};
+static const uint32_t RC_MIN_US = 800;      /* a pulse outside this is noise */
+static const uint32_t RC_MAX_US = 2200;
+static const uint32_t RC_STALE_MS = 100;    /* older than this reports 0 */
+static const uint32_t RC_PUSH_MS = 25;      /* 40 Hz, as the RC hat used */
+static uint32_t last_rc_push_ms = 0;
 static int      edge_pushes  = 0;   /* pin_edges notifications sent */
 
 static const uint32_t EDGE_PUSH_MS = 10;
@@ -327,6 +356,56 @@ static void on_edge(const struct device *port, struct gpio_callback *cb, gpio_po
   atomic_inc(&((EdgeWatch *)cb)->count);
 }
 
+/* An RC pin: time each high pulse, rising edge to falling edge. */
+static void on_rc_edge(const struct device *port, struct gpio_callback *cb, gpio_port_pins_t fired) {
+  ARG_UNUSED(fired);
+  EdgeWatch *w = (EdgeWatch *)cb;
+  uint32_t now = micros();
+  if (gpio_pin_get_raw(port, digital_specs[w->n].pin) == 1) {
+    w->rc_rise = now;
+  } else {
+    uint32_t width = now - w->rc_rise;
+    if (width >= RC_MIN_US && width <= RC_MAX_US) {
+      w->rc_width = width;
+      w->rc_stamp = millis();
+    }
+  }
+}
+
+/* The pin's latest RC pulse, or 0 if it has had none for RC_STALE_MS. */
+static int rc_width_of(int n) {
+  if (n < 0) return 0;
+  uint32_t stamp = watches[n].rc_stamp, width = watches[n].rc_width;
+  if (width == 0 || millis() - stamp > RC_STALE_MS) return 0;
+  return (int)width;
+}
+
+/* Arm pin n's interrupt: edge 1..3 counts edges, 4 measures RC pulses.
+ * The pin must already be an input.  -EBUSY if its EXTI partner is armed. */
+static int arm(int n, int edge) {
+  for (int k = 0; k < HEADER_PINS; k++) {
+    if (k != n && watches[k].edge != 0 && digital_refs[k].pin == digital_refs[n].pin) return -EBUSY;
+  }
+  static const gpio_flags_t flags[] = {0, GPIO_INT_EDGE_RISING, GPIO_INT_EDGE_FALLING,
+                                       GPIO_INT_EDGE_BOTH, GPIO_INT_EDGE_BOTH};
+  const struct device *port = digital_specs[n].port;
+  gpio_pin_t pin = digital_specs[n].pin;
+  watches[n].n = n;
+  atomic_set(&watches[n].count, 0);
+  watches[n].rc_width = 0;
+  watches[n].rc_stamp = 0;
+  gpio_init_callback(&watches[n].cb, edge == 4 ? on_rc_edge : on_edge, BIT(pin));
+  int rc = gpio_add_callback(port, &watches[n].cb);
+  if (rc != 0) return rc;
+  rc = gpio_pin_interrupt_configure(port, pin, flags[edge]);
+  if (rc != 0) {
+    gpio_remove_callback(port, &watches[n].cb);
+    return rc;
+  }
+  watches[n].edge = edge;
+  return 0;
+}
+
 static void push_edges(int n) {
   int count = (int)atomic_set(&watches[n].count, 0);
   if (count == 0) return;
@@ -342,6 +421,15 @@ static void unwatch(int n) {
   gpio_remove_callback(digital_specs[n].port, &watches[n].cb);
   watches[n].edge = 0;
   push_edges(n);
+  for (int c = 0; c < 3; c++) {
+    if (rc_pins[c] == n) rc_pins[c] = -1;   /* e.g. pin_mode on an RC pin */
+  }
+}
+
+static void rc_detach() {
+  for (int c = 0; c < 3; c++) {
+    if (rc_pins[c] >= 0) unwatch(rc_pins[c]);
+  }
 }
 
 /* Any call from the host proves it is alive. */
@@ -464,24 +552,55 @@ int rpc_watch_edges(int n, int edge) {
   if (!valid_pin(n)) return -EINVAL;
   if (edge < 1 || edge > 3) return -EINVAL;
   if (!is_input(n)) return -EPERM;
-  for (int k = 0; k < HEADER_PINS; k++) {
-    if (k != n && watches[k].edge != 0 && digital_refs[k].pin == digital_refs[n].pin) return -EBUSY;
-  }
   unwatch(n);
-  static const gpio_flags_t flags[] = {0, GPIO_INT_EDGE_RISING, GPIO_INT_EDGE_FALLING, GPIO_INT_EDGE_BOTH};
-  const struct device *port = digital_specs[n].port;
-  gpio_pin_t pin = digital_specs[n].pin;
-  atomic_set(&watches[n].count, 0);
-  gpio_init_callback(&watches[n].cb, on_edge, BIT(pin));
-  int rc = gpio_add_callback(port, &watches[n].cb);
-  if (rc != 0) return rc;
-  rc = gpio_pin_interrupt_configure(port, pin, flags[edge]);
-  if (rc != 0) {
-    gpio_remove_callback(port, &watches[n].cb);
-    return rc;
+  return arm(n, edge);
+}
+
+int rpc_rc_attach(int st, int th, int mode) {
+  host_seen();
+  int want[3] = {st, th, mode};
+  for (int c = 0; c < 3; c++) {
+    if (c == 2 && want[c] == -1) continue;
+    if (!valid_pin(want[c])) return -EINVAL;
+    for (int d = 0; d < c; d++) {
+      if (want[d] == want[c]) return -EINVAL;
+    }
   }
-  watches[n].edge = edge;
+  rc_detach();
+  for (int c = 0; c < 3; c++) {
+    int n = want[c];
+    if (n < 0) continue;
+    unwatch(n);
+    if (pins[n].mode == MODE_PWM) stop_pwm(n);
+    int rc = configure_gpio(n, MODE_INPUT);
+    if (rc == 0) {
+      pins[n] = {MODE_INPUT, 0, 0};
+      rc = arm(n, 4);
+    }
+    if (rc != 0) {
+      rc_detach();
+      return rc;
+    }
+    rc_pins[c] = n;
+  }
   return 0;
+}
+
+int rpc_rc_detach() {
+  host_seen();
+  rc_detach();
+  return 0;
+}
+
+String rpc_get_rc() {
+  host_seen();
+  uint32_t newest = 0;
+  for (int c = 0; c < 3; c++) {
+    if (rc_pins[c] >= 0 && watches[rc_pins[c]].rc_stamp > newest) newest = watches[rc_pins[c]].rc_stamp;
+  }
+  uint32_t age = (newest == 0) ? 999999 : (millis() - newest);
+  return String(rc_width_of(rc_pins[0])) + ", " + String(rc_width_of(rc_pins[1])) + ", "
+       + String(rc_width_of(rc_pins[2])) + ", " + String(age);
 }
 
 int rpc_unwatch_edges(int n) {
@@ -526,6 +645,7 @@ Stats rpc_get_stats() {
   s["hang_ms"]     = hang_ms;
   s["edges"]       = edges;
   s["edge_pushes"] = edge_pushes;
+  s["rc_pushes"]   = rc_pushes;
   return s;
 }
 
@@ -608,6 +728,9 @@ void setup() {
   Bridge.provide_safe("pin_write_many", rpc_pin_write_many);
   Bridge.provide_safe("watch_edges",    rpc_watch_edges);
   Bridge.provide_safe("unwatch_edges",  rpc_unwatch_edges);
+  Bridge.provide_safe("rc_attach",      rpc_rc_attach);
+  Bridge.provide_safe("rc_detach",      rpc_rc_detach);
+  Bridge.provide_safe("get_rc",         rpc_get_rc);
   Bridge.provide_safe("keep_alive",     rpc_keep_alive);
   Bridge.provide_safe("pin_state",      rpc_pin_state);
   Bridge.provide_safe("get_stats",      rpc_get_stats);
@@ -625,6 +748,11 @@ void loop() {
     for (int n = 0; n < HEADER_PINS; n++) {
       if (watches[n].edge != 0) push_edges(n);
     }
+  }
+  if (rc_pins[0] >= 0 && millis() - last_rc_push_ms >= RC_PUSH_MS) {
+    last_rc_push_ms = millis();
+    Bridge.notify("rc_input", rc_width_of(rc_pins[0]), rc_width_of(rc_pins[1]), rc_width_of(rc_pins[2]));
+    rc_pushes++;
   }
   /* No delay: after loop() the bridge's hook serves one waiting call, or
    * sleeps 1 ms if there is none. */

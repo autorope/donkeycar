@@ -239,7 +239,6 @@ NETWORK_JS_SERVER_IP = None
 # "DC_STEER_THROTTLE" uses HBridge pwm to control one steering dc motor, and one drive wheel motor
 # "DC_TWO_WHEEL" uses HBridge in 2-pin mode to control two drive motors, one on the left, and one on the right.
 # "DC_TWO_WHEEL_L298N" using HBridge in 3-pin mode to control two drive motors, one of the left and one on the right.
-# "UNOQ" Arduino UNO Q, servo and ESC driven by the board's own MCU
 # "MOCK" no drive train.  This can be used to test other features in a test rig.
 # "VESC" VESC Motor controller to set servo angle and duty cycle
 
@@ -252,7 +251,6 @@ NETWORK_JS_SERVER_IP = None
 # "DC_TWO_WHEEL": Differential drive (tank style), 2 Pin HBridge
 # "DC_TWO_WHEEL_L298N": Differential drive (tank style), 3 Pin HBridge
 # "VESC": VESC Motor Controller
-# "UNOQ": Arduino UNO Q (MCU drives the servo and ESC)
 DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE"
 
 # Configuration for PWM_STEERING_THROTTLE (Standard RC Car)
@@ -260,6 +258,9 @@ DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE"
 # Uses a PwmPin for steering (servo) and a second PwmPin for throttle (ESC)
 # Base PWM Frequence is presumed to be 60hz; use PWM_xxxx_SCALE to adjust pulse with for non-standard PWM frequencies
 # Requires calibration using 'donkey calibrate'.
+# On an Arduino UNO Q use its header pins, e.g. "UNOQ.D2" for steering and
+# "UNOQ.D5" for throttle, with the unoq_pins sketch on its MCU; any of its 13
+# PWM pins will do (see the UNOQ pin specifier notes below).
 PWM_STEERING_THROTTLE = {
 	"PWM_STEERING_PIN": "PCA9685.1:40.1",   # Pin for steering servo
 	"PWM_STEERING_SCALE": 1.0,              # PWM frequency compensation
@@ -301,6 +302,9 @@ PWM_STEERING_THROTTLE = {
 # - use PCA9685 for PCA9685 pin output
 #   - include colon separated I2C channel and address 
 #   - for example "PCA9685.1:40.13"
+# - use UNOQ for an Arduino UNO Q's header pins, by their silkscreen names
+#   - for example "UNOQ.D2" or "UNOQ.A0"
+#   - flash arduino/unoq_pins/ to the board's MCU first
 # - RPI_GPIO, PIGPIO and PCA9685 can be mixed arbitrarily,
 #   although it is discouraged to mix RPI_GPIO and PIGPIO.
 #
@@ -485,20 +489,22 @@ MM1_SHOW_STEERING_VALUE = False
 MM1_SERIAL_PORT = '/dev/ttyAMA0'
 
 #
-# Configuration for DRIVE_TRAIN_TYPE = "UNOQ" and CONTROLLER_TYPE = "UNOQ"
+# Configuration for the Arduino UNO Q, and for CONTROLLER_TYPE = "UNOQ"
 #
 # On the Arduino UNO Q the header pins belong to the board's STM32 MCU rather
-# than to Linux, so the steering servo, the ESC and any RC receiver are all
-# reached through the MCU.  Flash arduino/unoq_rc_hat/ to it first; see
-# ARDUINO_UNO_Q_SETUP.md.
+# than to Linux, so every UNOQ pin, and any RC receiver, is reached through
+# the MCU.  Flash arduino/unoq_pins/ to it first; see ARDUINO_UNO_Q_SETUP.md.
+# Drive the servo and ESC with DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE".
 #
-# Pulse widths below are in microseconds, as for the MM1.  Find the real
-# values for your car with `donkey calibrate` rather than trusting these.
+# CONTROLLER_TYPE = "UNOQ" reads an RC receiver: the MCU times its pulses on
+# the pins below.  Pulse widths are in microseconds, as for the MM1.
 UNOQ_BRIDGE_ADDRESS = 'unix:///var/run/arduino-router.sock'
-UNOQ_STEERING_MID = 1500      # pulse width for straight ahead
-UNOQ_MAX_FORWARD = 2000       # pulse width for full throttle
-UNOQ_STOPPED_PWM = 1500       # pulse width for neutral throttle
-UNOQ_MAX_REVERSE = 1000       # pulse width for full reverse
+UNOQ_RC_STEERING_PIN = "UNOQ.D3"   # receiver steering channel
+UNOQ_RC_THROTTLE_PIN = "UNOQ.D4"   # receiver throttle channel
+UNOQ_RC_MODE_PIN = "UNOQ.D6"       # receiver mode channel, or None
+UNOQ_MAX_FORWARD = 2000       # receiver pulse width for full throttle
+UNOQ_STOPPED_PWM = 1500       # receiver pulse width for neutral throttle
+UNOQ_MAX_REVERSE = 1000       # receiver pulse width for full reverse
 UNOQ_SHOW_STEERING_VALUE = False
 UNOQ_RC_POLL = False          # True polls the MCU instead of receiving pushes
 

@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 21 / 29 tasks.**
+**IN PROGRESS — 22 / 29 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓▓▓▓░░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓▓▓▓▓░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -977,7 +977,7 @@ another on D5 (or the car's ESC), and one jumper wire.
       at 5 Hz and 120 of 120 at 20 Hz; A0 was refused while D8 watched;
       after a watchdog reset D8 counted 20 of 20 again. 172 tests pass on
       the Mac and the board; mypy reports nothing new.)
-- [ ] **6.9** Move the car onto the provider (Decision 3): add `rc_attach` to the
+- [x] **6.9** Move the car onto the provider (Decision 3): add `rc_attach` to the
       sketch and point `UnoQRcHatController` at it; remove
       `DRIVE_TRAIN_TYPE = "UNOQ"`, `UnoQRcHatDriver` and
       `arduino/unoq_rc_hat/`; document `PWM_STEERING_THROTTLE` with
@@ -988,6 +988,38 @@ another on D5 (or the car's ESC), and one jumper wire.
       Then F3's case: a `DC_TWO_WHEEL_L298N` config on six UNOQ pins (LEDs or
       a meter, no motors needed) holds 30 Hz while throttle is swept through
       repeated direction reversals. Tests pass on Mac and board.
+      (Done 2026-12-15. The sketch gained `rc_attach(st, th, mode)`,
+      `rc_detach` and `get_rc`: each RC pin's pulses are timed in an
+      interrupt and pushed as `rc_input` at 40 Hz, 0 for a channel silent
+      for 100 ms. `UnoQRcHatController` takes its pins from
+      `UNOQ_RC_STEERING_PIN` / `_THROTTLE_PIN` / `_MODE_PIN` (defaults D3,
+      D4, D6, as before) and registers `rc_attach` with the pin writer, so
+      an MCU reset turns capture on again. `DRIVE_TRAIN_TYPE = "UNOQ"`,
+      `UnoQRcHatDriver`, `UNOQ_STEERING_MID` and `arduino/unoq_rc_hat/` are
+      gone; a UNO Q car is `PWM_STEERING_THROTTLE` with `UNOQ.D2` /
+      `UNOQ.D5`, documented in `cfg_complete.py`. Verified on the board with
+      a mock camera (no USB camera was attached), driven through the web
+      controller's websocket, steering read back from the MCU:
+
+      | Run | Steps | Time | Rate |
+      |---|---|---|---|
+      | Drive, 20 Hz | 400 | 20.14 s | 19.9 Hz |
+      | Drive, 30 Hz | 600 | 20.27 s | 29.6 Hz |
+      | Record, 20 Hz | 200 | 10.03 s | 19.9 Hz |
+      | Record, 30 Hz | 300 | 10.15 s | 29.6 Hz |
+      | L298N on A1-A4, D9, D10, 30 Hz, reversing every 0.25 s | 600 | 20.14 s | 29.8 Hz |
+
+      All 36 steering readbacks were right. The L298N check once looked as if
+      both direction pins were high; that was the check reading them in two
+      calls (the both-high samples moved to the other reversal when the read
+      order was swapped). A test now drives the motor part on a fake MCU with
+      the writer sending half way through each reversal: both low, never both
+      high. RC capture was checked without a receiver, D7 making pulses for
+      D8: 1000/1500/2000/1234 us read within 3 us, angles -1/0/+1, and again
+      after a watchdog reset; polling (`UNOQ_RC_POLL`) reads the same widths.
+      170 tests pass on the Mac; on the board all but
+      the two PCA9685 tests, which need Linux I2C and fail on its old checkout
+      too.)
 - [ ] **6.10** Update `ARDUINO_UNO_Q_SETUP.md` and its test plan for the new
       sketch, the pin ids, the pin table from 6.1, and calibration; check the
       ESC's behaviour on watchdog trip (Decision 4) and record it.

@@ -1,52 +1,44 @@
 """
-unoq.py - donkeycar drive train for the Arduino UNO Q.
+unoq.py - RC receiver input on the Arduino UNO Q.
 
-The UNO Q's Arduino header belongs to its STM32U585, so the servo, the ESC
-and the RC receiver are all the MCU's business.  The MCU runs the sketch in
-arduino/unoq_rc_hat/, which emits the servo pulses and captures RC input, and
-these parts talk to it over the router bridge (see unoq_bridge.py).
+The UNO Q's Arduino header belongs to its STM32U585, so an RC receiver is
+read by the MCU.  The unoq_pins sketch (arduino/unoq_pins/) times each
+receiver pulse in an interrupt, which a host a bridge round trip away could
+not do, and pushes the widths to Linux as `rc_input`.
 
-This is the same split as the Robo HAT MM1 (parts/robohat.py) and the DIY
-Robocars RC hat, and deliberately mirrors their shape:
-
-    UnoQRcHatDriver      steering/throttle in -1..1  ->  pulse widths
     UnoQRcHatController   RC receiver  ->  user steering/throttle and mode
 
-The pulse maths is the MM1's, because it is the same problem and that code is
-field-tested; the transport is what differs.  One set_pulse call sets both
-channels and costs ~7.4ms, so the driver deliberately makes one call per
-frame rather than one per channel.
+The servo and ESC are not driven from here: they are ordinary PWM pins, so a
+UNO Q car uses DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE" with pins such as
+UNOQ.D2 and UNOQ.D5 (see parts/pins.py).
 
 Config (see the unoq section of myconfig.py):
-    UNOQ_BRIDGE_ADDRESS   router socket, default unix:///var/run/arduino-router.sock
-    UNOQ_STEERING_MID     pulse width for straight ahead
-    UNOQ_MAX_FORWARD      pulse width for full throttle
-    UNOQ_STOPPED_PWM      pulse width for neutral throttle
-    UNOQ_MAX_REVERSE      pulse width for full reverse
+    UNOQ_BRIDGE_ADDRESS     router socket, default unix:///var/run/arduino-router.sock
+    UNOQ_RC_STEERING_PIN    receiver steering channel, e.g. "UNOQ.D3"
+    UNOQ_RC_THROTTLE_PIN    receiver throttle channel, e.g. "UNOQ.D4"
+    UNOQ_RC_MODE_PIN        receiver mode channel, or None
+    UNOQ_MAX_FORWARD        pulse width for full throttle
+    UNOQ_STOPPED_PWM        pulse width for neutral throttle
+    UNOQ_MAX_REVERSE        pulse width for full reverse
 """
-from typing import Optional
+from typing import Optional, Tuple
+import errno
 import logging
 import time
 
 import donkeycar as dk
 from donkeycar.parts.unoq_bridge import (  # noqa: F401  (reset_shared_bridges re-exported)
-    DEFAULT_ADDRESS, UnoQBridge, UnoQBridgeError, reset_shared_bridges, shared_bridge,
+    DEFAULT_ADDRESS, UnoQBridge, UnoQBridgeError, UnoQPinError, UnoQPinWriter,
+    reset_shared_bridges, shared_bridge, shared_pin_writer,
 )
 
 logger = logging.getLogger(__name__)
 
-# The sketch clamps to this range too; mirrored here so we never even ask for
-# a pulse a servo cannot accept.
-PULSE_MIN = 500
-PULSE_MAX = 2500
-
-
 def _shared_bridge(cfg, bridge: Optional[UnoQBridge] = None) -> UnoQBridge:
     """
-    A car built with both parts must not open two connections to the router,
-    so both take the process-wide one for the configured address (see
-    unoq_bridge.shared_bridge).  The template then just constructs both parts
-    without having to thread a bridge between them.
+    The controller and the pin provider must not open two connections to the
+    router, so both take the process-wide one for the configured address
+    (see unoq_bridge.shared_bridge).
     :param bridge: an existing connection to use; tests pass a fake here,
                    which also bypasses the cache
     :return: the connection for this config's router address
@@ -56,84 +48,33 @@ def _shared_bridge(cfg, bridge: Optional[UnoQBridge] = None) -> UnoQBridge:
     return shared_bridge(getattr(cfg, "UNOQ_BRIDGE_ADDRESS", DEFAULT_ADDRESS))
 
 
-class UnoQRcHatDriver:
+def _rc_pins(cfg) -> Tuple[int, int, int]:
     """
-    Drives the steering servo and the ESC through the MCU.
-    Takes steering and throttle in -1..1, as donkeycar's other drive trains do.
+    The configured receiver pins as Arduino pin numbers, the mode pin -1 if
+    there is none.
+    :except: ValueError for a pin id that is not a UNOQ input pin, or a pin
+             named twice
     """
+    from donkeycar.parts.pins import UnoQInputPin
 
-    def __init__(self, cfg, bridge: Optional[UnoQBridge] = None,
-                 debug: bool = False) -> None:
-        self.cfg = cfg
-        self.debug = debug
-        self.bridge = _shared_bridge(cfg, bridge)
-        self.STEERING_MID = cfg.UNOQ_STEERING_MID
-        self.MAX_FORWARD = cfg.UNOQ_MAX_FORWARD
-        self.STOPPED_PWM = cfg.UNOQ_STOPPED_PWM
-        self.MAX_REVERSE = cfg.UNOQ_MAX_REVERSE
-        self.on = True
-        # Leave the car neutral until something actually commands it.
-        self.set_pulse(0.0, 0.0)
+    def number(key: str, default: Optional[str]) -> int:
+        pin_id = getattr(cfg, key, default)
+        if not pin_id:
+            if key == "UNOQ_RC_MODE_PIN":
+                return -1
+            raise ValueError(f"{key} must name a pin, like 'UNOQ.D3'")
+        provider = str(pin_id).partition(".")[0]
+        if provider != "UNOQ":
+            raise ValueError(f"{key} = {pin_id!r} must be a UNOQ pin, like 'UNOQ.D3'")
+        return UnoQInputPin.of(str(pin_id)).number
 
-    def trim_out_of_bound_value(self, value: float) -> float:
-        if value > 1:
-            logger.warning(f"Value {value} is greater than 1, clamping")
-            return 1.0
-        if value < -1:
-            logger.warning(f"Value {value} is less than -1, clamping")
-            return -1.0
-        return value
-
-    def is_valid_pwm_value(self, value: float) -> bool:
-        return PULSE_MIN <= value <= PULSE_MAX
-
-    def set_pulse(self, steering: float, throttle: float) -> None:
-        """
-        :param steering: -1 (full left) .. 1 (full right)
-        :param throttle: -1 (full reverse) .. 1 (full forward)
-        """
-        try:
-            steering = self.trim_out_of_bound_value(steering)
-            throttle = self.trim_out_of_bound_value(throttle)
-
-            if throttle > 0:
-                output_throttle = dk.utils.map_range_float(
-                    throttle, 0, 1.0, self.STOPPED_PWM, self.MAX_FORWARD)
-            else:
-                output_throttle = dk.utils.map_range_float(
-                    throttle, -1.0, 0, self.MAX_REVERSE, self.STOPPED_PWM)
-
-            output_steering = self.STEERING_MID * (1 + steering * 0.5)
-
-            if not (self.is_valid_pwm_value(output_steering)
-                    and self.is_valid_pwm_value(output_throttle)):
-                logger.warning(
-                    f"Invalid pulse: steering={output_steering} "
-                    f"throttle={output_throttle}; not sending")
-                return
-
-            if self.debug:
-                logger.info(f"steering={output_steering:.0f}us "
-                            f"throttle={output_throttle:.0f}us")
-            # One call for both channels: the round trip is ~7.4ms, so two
-            # calls per frame would cost 15ms of a 50ms budget at 20Hz.
-            self.bridge.call("set_pulse", int(output_steering), int(output_throttle))
-        except UnoQBridgeError as e:
-            logger.error(f"Failed to send pulse to the MCU: {e}")
-        except OSError as e:
-            logger.error(f"Bridge I/O error: {e}")
-
-    def run(self, steering: float, throttle: float) -> None:
-        self.set_pulse(steering, throttle)
-
-    def shutdown(self) -> None:
-        self.on = False
-        try:
-            # Stop the car rather than leaving the last throttle applied.
-            self.bridge.call("set_pulse", int(self.STEERING_MID),
-                             int(self.STOPPED_PWM))
-        except Exception as e:
-            logger.warning(f"Could not neutralise the drive train: {e}")
+    pins = (number("UNOQ_RC_STEERING_PIN", "UNOQ.D3"),
+            number("UNOQ_RC_THROTTLE_PIN", "UNOQ.D4"),
+            number("UNOQ_RC_MODE_PIN", "UNOQ.D6"))
+    used = [p for p in pins if p >= 0]
+    if len(set(used)) != len(used):
+        raise ValueError(f"The RC receiver pins must differ: {pins}")
+    return pins
 
 
 class UnoQRcHatController:
@@ -141,19 +82,41 @@ class UnoQRcHatController:
     Reads the RC receiver through the MCU and reports user steering, throttle
     and mode, so the car can be driven from a transmitter.
 
-    The sketch pushes RC values as `rc_input` notifications at ~40Hz, so this
-    does not poll: values arrive on the bridge's reader thread and run() just
-    reports the latest.  If the sketch's push is unavailable, set
-    UNOQ_RC_POLL = True to fall back to calling its get_rc() instead.
+    Construction turns on the sketch's RC capture (`rc_attach`) for the
+    configured pins.  The sketch then pushes RC values as `rc_input`
+    notifications at 40 Hz, so this does not poll: values arrive on the
+    bridge's reader thread and run() just reports the latest.  If the push is
+    unavailable, set UNOQ_RC_POLL = True to call the sketch's get_rc()
+    instead.
+
+    The capture is registered with the pin writer like any other pin's set
+    up, so if the MCU restarts the writer turns it on again.
     """
 
     def __init__(self, cfg, bridge: Optional[UnoQBridge] = None,
-                 debug: bool = False) -> None:
+                 debug: bool = False,
+                 writer: Optional[UnoQPinWriter] = None) -> None:
+        """
+        :param bridge: a connection to use instead of the shared one; tests
+                       pass a fake here
+        :param writer: a pin writer to use; by default the shared one, or a
+                       new one of this part's own when a bridge is given
+        :except: ValueError for bad pin config; RuntimeError if a pin's
+                 interrupt line is taken by another pin
+        """
         self.cfg = cfg
         self.debug = debug
+        self.rc_pins = _rc_pins(cfg)
         self.bridge = _shared_bridge(cfg, bridge)
+        self._own_writer = writer is None and bridge is not None
+        if writer is not None:
+            self.writer = writer
+        elif bridge is not None:
+            self.writer = UnoQPinWriter(bridge)
+        else:
+            self.writer = shared_pin_writer(
+                getattr(cfg, "UNOQ_BRIDGE_ADDRESS", DEFAULT_ADDRESS))
 
-        self.STEERING_MID = cfg.UNOQ_STEERING_MID
         self.MAX_FORWARD = cfg.UNOQ_MAX_FORWARD
         self.STOPPED_PWM = cfg.UNOQ_STOPPED_PWM
         self.MAX_REVERSE = cfg.UNOQ_MAX_REVERSE
@@ -172,6 +135,17 @@ class UnoQRcHatController:
         if not self.poll:
             self.bridge.provide("rc_input", self._on_rc_input)
             logger.info("Listening for pushed rc_input from the MCU")
+        try:
+            self.writer.start_pin(self.rc_pins[0], [("rc_attach", self.rc_pins)], None)
+        except UnoQPinError as e:
+            self._release()
+            if e.code == -errno.EBUSY:
+                raise RuntimeError(
+                    f"RC receiver pins {self.rc_pins}: one shares an interrupt line "
+                    "with a pin already watching edges, so only one of them can "
+                    "at a time") from e
+            raise
+        logger.info(f"RC capture on pins {self.rc_pins} (steering, throttle, mode)")
 
     def _on_rc_input(self, steering_us: int, throttle_us: int,
                      mode_us: int = 0) -> None:
@@ -241,8 +215,17 @@ class UnoQRcHatController:
 
     def shutdown(self) -> None:
         self.on = False
+        try:
+            self.writer.stop_pin(self.rc_pins[0], [("rc_detach", ())])
+        except UnoQBridgeError as e:
+            logger.warning(f"Could not stop RC capture: {e}")
+        self._release()
+
+    def _release(self) -> None:
         if not self.poll:
             try:
                 self.bridge.unprovide("rc_input")
             except Exception as e:
                 logger.warning(f"Could not unregister rc_input: {e}")
+        if self._own_writer:
+            self.writer.close()
