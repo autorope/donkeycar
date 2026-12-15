@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 16 / 29 tasks.**
+**IN PROGRESS — 17 / 29 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓░░░░░░░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓░░░░░░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -848,11 +848,23 @@ another on D5 (or the car's ESC), and one jumper wire.
       Variable-length arrays work, but an empty one does not (F10). The CLI
       now takes a JSON list argument, e.g. `pin_write_many [2,5898]`.
       Tests pass on the Mac and the board.)
-- [ ] **6.4** Add edge watching to the sketch (Decision 7): `watch_edges(pin,
+- [x] **6.4** Add edge watching to the sketch (Decision 7): `watch_edges(pin,
       edge)`, `unwatch_edges(pin)`, batched `pin_edges` notifications, and
       releasing the EXTI line on unwatch (F6).
       *Verify:* jumper D7→D8, toggle D7 N times from the CLI, and
       `--listen pin_edges` reports N edges.
+      (Done 2026-12-15. Five toggles from separate `digital_write` CLI
+      calls gave exactly 10 edges on `--listen pin_edges`, each push with
+      the right level. From one script: 100 toggles gave 200 / 100 / 100
+      edges for both / rising / falling, and a burst of 20 toggles inside
+      one `pin_write_many`, microseconds apart, still counted 20 falling
+      and 40 total, so the interrupt keeps up with back-to-back writes. All
+      six EXTI pairs refuse the second pin with `-16` in both directions and
+      accept it once the first is unwatched, which is F6's release working;
+      D8 counts normally after its line has been to A0 and back. Watching an
+      output is refused (`-1`), and `pin_mode` or `pwm_set` on a watched pin
+      stops watching it. `pin_state` now reports the watched edge, and
+      `get_stats` the edges pushed.)
 - [ ] **6.5** Add the writer thread (Decisions 5 and 6) to the shared bridge
       in `unoq_bridge.py`: change-only, latest-wins, one `pin_write_many` per
       batch, paced by replies, 100 ms keep-alive, deferred errors, and

@@ -22,7 +22,8 @@
  *                 input, a duty for a pin with no pwm_set)
  *   -ERANGE (-34) frequency outside the pin's range (pwm_limits)
  *   -EBUSY  (-16) the pin's timer is already running another pin at a
- *                 different frequency
+ *                 different frequency, or (watch_edges) the pin's EXTI
+ *                 line is taken by its partner pin
  *   other         passed through from Zephyr's GPIO or PWM driver
  *
  *   pin_mode(pin, mode)            0 input, 1 output starting low,
@@ -45,12 +46,28 @@
  *   keep_alive()                   [boot, trips]: tells the host-silence
  *                                  check the host is alive, with nothing to
  *                                  write
- *   pin_state(pin)                 [mode, level or duty, hz]; mode as for
- *                                  pin_mode, or 5 PWM, -1 never set up
+ *   watch_edges(pin, edge)         count edges on an input pin: 1 rising,
+ *                                  2 falling, 3 both.  The counts are pushed
+ *                                  as pin_edges (below).  Only one pin per
+ *                                  EXTI line can be watched: the pairs are
+ *                                  D0/A3, D1/A2, D3/A5, D5/D20, D6/A4, D8/A0.
+ *   unwatch_edges(pin)             stop, pushing any edges still counted
+ *   pin_state(pin)                 [mode, level or duty, hz, edge]; mode as
+ *                                  for pin_mode, or 5 PWM, -1 never set up;
+ *                                  edge as for watch_edges, 0 not watched
  *   get_stats()                    {boot, uptime_ms, calls, batches,
- *                                  pin_writes, trips, reset_flags, hang_ms}
+ *                                  pin_writes, trips, reset_flags, hang_ms,
+ *                                  edges, edge_pushes}
  *   debug_hang()                   never returns: proves the hardware
  *                                  watchdog resets a hung MCU
+ *
+ * Pushed to the host (a notification; the host provides the method):
+ *   pin_edges(pin, count, level)   every 10 ms, for each watched pin that saw
+ *                                  edges: how many, and the pin's level now.
+ *                                  Counted in the interrupt, so none is lost
+ *                                  between pushes; but the host learns of
+ *                                  them up to ~10 ms (plus a round trip)
+ *                                  late, so this is for counting, not timing.
  *
  * Safety:
  *   - Host silence.  500 ms with no call sets every PWM pin to duty 0, i.e.
@@ -95,6 +112,14 @@ struct PinState {
   int      mode;    /* PinUse; MODE_OUTPUT_LOW stands for any output */
   int      value;   /* output level, or PWM duty in 1/65536ths */
   uint32_t hz;      /* PWM frequency, 0 when not PWM */
+};
+
+/* One per header pin.  cb comes first: the interrupt handler gets a pointer
+ * to it and casts back to the EdgeWatch. */
+struct EdgeWatch {
+  struct gpio_callback cb;
+  int      edge;     /* 0 not watched, 1 rising, 2 falling, 3 both */
+  atomic_t count;    /* edges since the last push */
 };
 
 struct GpioRef {
@@ -146,6 +171,7 @@ int init_dev_apply_channel_pinctrl(const struct device *dev, size_t state_pin_id
 
 static const int HEADER_PINS = 22;   /* D0..D13, A0..A5, D20, D21 */
 static PinState pins[HEADER_PINS];
+static EdgeWatch watches[HEADER_PINS];
 
 /* ---------- registers outside Zephyr's reach ---------- *
  * The watchdog, reset flags and backup registers, through ST's own CMSIS
@@ -172,6 +198,11 @@ static int      calls        = 0;
 static int      batches      = 0;
 static int      pin_writes   = 0;
 static int      trips        = 0;
+static int      edges        = 0;   /* edges pushed to the host, in total */
+static int      edge_pushes  = 0;   /* pin_edges notifications sent */
+
+static const uint32_t EDGE_PUSH_MS = 10;
+static uint32_t last_edge_push_ms = 0;
 
 /* ---------- pins ---------- */
 
@@ -280,6 +311,39 @@ static int write_one(int n, int value) {
   return -EPERM;
 }
 
+/* ---------- edges ---------- *
+ * Through Zephyr's GPIO API rather than attachInterrupt(): the core's
+ * detachInterrupt() never releases the EXTI line (F6), so a pin's partner
+ * could never be watched afterwards. */
+
+static bool is_input(int n) {
+  return pins[n].mode == MODE_INPUT || pins[n].mode == MODE_INPUT_PU ||
+         pins[n].mode == MODE_INPUT_PD;
+}
+
+static void on_edge(const struct device *port, struct gpio_callback *cb, gpio_port_pins_t fired) {
+  ARG_UNUSED(port);
+  ARG_UNUSED(fired);
+  atomic_inc(&((EdgeWatch *)cb)->count);
+}
+
+static void push_edges(int n) {
+  int count = (int)atomic_set(&watches[n].count, 0);
+  if (count == 0) return;
+  int level = gpio_pin_get_raw(digital_specs[n].port, digital_specs[n].pin);
+  Bridge.notify("pin_edges", n, count, level);
+  edges += count;
+  edge_pushes++;
+}
+
+static void unwatch(int n) {
+  if (watches[n].edge == 0) return;
+  gpio_pin_interrupt_configure(digital_specs[n].port, digital_specs[n].pin, GPIO_INT_DISABLE);
+  gpio_remove_callback(digital_specs[n].port, &watches[n].cb);
+  watches[n].edge = 0;
+  push_edges(n);
+}
+
 /* Any call from the host proves it is alive. */
 static void host_seen() {
   calls++;
@@ -294,6 +358,7 @@ int rpc_pin_mode(int n, int mode) {
   if (!valid_pin(n)) return -EINVAL;
   if (mode < MODE_INPUT || mode > MODE_OUTPUT_HIGH) return -EINVAL;
   if (mode == MODE_INPUT_PD && board_pullup(n)) return -EINVAL;
+  unwatch(n);
   if (pins[n].mode == MODE_PWM) stop_pwm(n);
   int rc = configure_gpio(n, mode);
   if (rc != 0) return rc;
@@ -335,6 +400,7 @@ int rpc_pwm_set(int n, int hz, int duty) {
     if (pwm_specs[j].dev == pwm_specs[i].dev && pins[k].hz != (uint32_t)hz) return -EBUSY;
   }
 
+  unwatch(n);
   bool was_pwm = pins[n].mode == MODE_PWM;
   if (!was_pwm) {
     int rc = route_pwm(n);
@@ -393,6 +459,38 @@ IntList rpc_pin_write_many(IntList pv) {
   return out;
 }
 
+int rpc_watch_edges(int n, int edge) {
+  host_seen();
+  if (!valid_pin(n)) return -EINVAL;
+  if (edge < 1 || edge > 3) return -EINVAL;
+  if (!is_input(n)) return -EPERM;
+  for (int k = 0; k < HEADER_PINS; k++) {
+    if (k != n && watches[k].edge != 0 && digital_refs[k].pin == digital_refs[n].pin) return -EBUSY;
+  }
+  unwatch(n);
+  static const gpio_flags_t flags[] = {0, GPIO_INT_EDGE_RISING, GPIO_INT_EDGE_FALLING, GPIO_INT_EDGE_BOTH};
+  const struct device *port = digital_specs[n].port;
+  gpio_pin_t pin = digital_specs[n].pin;
+  atomic_set(&watches[n].count, 0);
+  gpio_init_callback(&watches[n].cb, on_edge, BIT(pin));
+  int rc = gpio_add_callback(port, &watches[n].cb);
+  if (rc != 0) return rc;
+  rc = gpio_pin_interrupt_configure(port, pin, flags[edge]);
+  if (rc != 0) {
+    gpio_remove_callback(port, &watches[n].cb);
+    return rc;
+  }
+  watches[n].edge = edge;
+  return 0;
+}
+
+int rpc_unwatch_edges(int n) {
+  host_seen();
+  if (!valid_pin(n)) return -EINVAL;
+  unwatch(n);
+  return 0;
+}
+
 IntList rpc_keep_alive() {
   host_seen();
   IntList out;
@@ -411,6 +509,7 @@ IntList rpc_pin_state(int n) {
   out.push_back(pins[n].mode);
   out.push_back(pins[n].value);
   out.push_back((int)pins[n].hz);
+  out.push_back(watches[n].edge);
   return out;
 }
 
@@ -425,6 +524,8 @@ Stats rpc_get_stats() {
   s["trips"]       = trips;
   s["reset_flags"] = reset_flags;
   s["hang_ms"]     = hang_ms;
+  s["edges"]       = edges;
+  s["edge_pushes"] = edge_pushes;
   return s;
 }
 
@@ -491,7 +592,10 @@ static void check_host_silence() {
 /* ---------- main ---------- */
 
 void setup() {
-  for (int n = 0; n < HEADER_PINS; n++) pins[n] = {MODE_NONE, 0, 0};
+  for (int n = 0; n < HEADER_PINS; n++) {
+    pins[n] = {MODE_NONE, 0, 0};
+    watches[n].edge = 0;
+  }
   count_boot();
 
   Bridge.begin();
@@ -502,6 +606,8 @@ void setup() {
   Bridge.provide_safe("pwm_stop",       rpc_pwm_stop);
   Bridge.provide_safe("pwm_limits",     rpc_pwm_limits);
   Bridge.provide_safe("pin_write_many", rpc_pin_write_many);
+  Bridge.provide_safe("watch_edges",    rpc_watch_edges);
+  Bridge.provide_safe("unwatch_edges",  rpc_unwatch_edges);
   Bridge.provide_safe("keep_alive",     rpc_keep_alive);
   Bridge.provide_safe("pin_state",      rpc_pin_state);
   Bridge.provide_safe("get_stats",      rpc_get_stats);
@@ -514,6 +620,12 @@ void setup() {
 void loop() {
   feed_hardware_watchdog();
   check_host_silence();
+  if (millis() - last_edge_push_ms >= EDGE_PUSH_MS) {
+    last_edge_push_ms = millis();
+    for (int n = 0; n < HEADER_PINS; n++) {
+      if (watches[n].edge != 0) push_edges(n);
+    }
+  }
   /* No delay: after loop() the bridge's hook serves one waiting call, or
    * sleeps 1 ms if there is none. */
 }
