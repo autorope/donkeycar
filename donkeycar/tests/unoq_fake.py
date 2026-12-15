@@ -8,7 +8,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from donkeycar.parts.unoq_bridge import UnoQBridgeError
 
-EPERM, EINVAL = -1, -22
+EPERM, EINVAL, EBUSY = -1, -22, -16
+
+# Arduino pin numbers sharing an EXTI line: D0/A3, D1/A2, D3/A5, D5/D20,
+# D6/A4, D8/A0
+EXTI_PARTNER = {0: 17, 1: 16, 3: 19, 5: 20, 6: 18, 8: 14}
+EXTI_PARTNER.update({b: a for a, b in list(EXTI_PARTNER.items())})
 
 
 class FakeMCU:
@@ -28,6 +33,10 @@ class FakeMCU:
         self.refuse: Dict[int, int] = {}        # pin -> errno for its writes
         self.calls: List[Tuple[str, Tuple[Any, ...]]] = []
         self.lock = threading.Lock()
+        self.modes: Dict[int, int] = {}         # pin -> last pin_mode
+        self.levels: Dict[int, int] = {}        # pin -> level an input reads
+        self.watched: Dict[int, int] = {}       # pin -> edge
+        self.handlers: Dict[str, Callable[..., Any]] = {}
 
     def call(self, method: str, *params: Any, timeout: Optional[float] = None) -> Any:
         if self.delay:
@@ -40,6 +49,8 @@ class FakeMCU:
                 return [self.boot, self.trips]
             if method == "pin_mode":
                 pin, mode = params
+                self.modes[pin] = mode
+                self.watched.pop(pin, None)
                 if mode in (1, 4):                  # output, low or high
                     self.started[pin] = method
                     self.values[pin] = 1 if mode == 4 else 0
@@ -51,6 +62,19 @@ class FakeMCU:
                 pin = params[0]
                 self.started[pin] = method
                 self.values[pin] = params[2]
+                return 0
+            if method == "digital_read":
+                return self.levels.get(params[0], 0)
+            if method == "watch_edges":
+                pin, edge = params
+                if self.modes.get(pin) not in (0, 2, 3):
+                    return EPERM
+                if EXTI_PARTNER.get(pin) in self.watched:
+                    return EBUSY
+                self.watched[pin] = edge
+                return 0
+            if method == "unwatch_edges":
+                self.watched.pop(params[0], None)
                 return 0
             if method == "pwm_stop":
                 self.started.pop(params[0], None)
@@ -68,12 +92,25 @@ class FakeMCU:
                 return reply
             raise UnoQBridgeError(f"method not found: {method}")
 
+    def provide(self, method: str, handler: Callable[..., Any]) -> None:
+        self.handlers[method] = handler
+
+    def unprovide(self, method: str) -> None:
+        self.handlers.pop(method, None)
+
+    def push_edges(self, pin: int, count: int, level: int) -> None:
+        """What the sketch's loop() sends for a watched pin."""
+        self.levels[pin] = level
+        self.handlers["pin_edges"](pin, count, level)
+
     def reset(self) -> None:
         """An MCU restart: every pin forgotten, boot count up."""
         with self.lock:
             self.boot += 1
             self.started.clear()
             self.values.clear()
+            self.modes.clear()
+            self.watched.clear()
 
     def named(self, method: str) -> List[Tuple[Any, ...]]:
         with self.lock:

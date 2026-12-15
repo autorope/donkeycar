@@ -33,6 +33,7 @@ from typing import (Any, Callable, Dict, List, Optional, Protocol, Sequence,
 import errno
 import json
 import logging
+import queue
 import socket
 import threading
 import time
@@ -373,8 +374,12 @@ def reset_shared_bridges() -> None:
     with _writers_lock:
         writers = list(_writers.values())
         _writers.clear()
+        listeners = list(_listeners.values())
+        _listeners.clear()
     for w in writers:
         w.close()
+    for listener in listeners:
+        listener.close()
     with _shared_lock:
         cached = list(_shared.values())
         _shared.clear()
@@ -426,7 +431,7 @@ SetupCall = Tuple[str, Tuple[int, ...]]
 @dataclass
 class _PinEntry:
     setup: Sequence[SetupCall]
-    desired: int
+    desired: Optional[int]    # None: an input, never written
     acked: Optional[int]      # None: the MCU's value is unknown, so resend
     error: Optional[UnoQPinError] = field(default=None)
 
@@ -471,13 +476,15 @@ class UnoQPinWriter:
     #
     # ----- used by the pins -----
     #
-    def start_pin(self, pin: int, setup: Sequence[SetupCall], value: int) -> None:
+    def start_pin(self, pin: int, setup: Sequence[SetupCall], value: Optional[int]) -> None:
         """
         Set a pin up on the MCU now, and remember how, to redo it after an
         MCU reset.
         :param pin: Arduino pin number, 0..21
         :param setup: calls that set the pin up, each answering 0
-        :param value: the value the pin has once set up
+        :param value: the value the pin has once set up, or None for an
+                      input, which is set up again after a reset but never
+                      written
         :except: UnoQPinError if the MCU refuses a setup call
         """
         self._run_setup(pin, setup)
@@ -506,12 +513,22 @@ class UnoQPinWriter:
             entry = self._pins.get(pin)
             if entry is None:
                 raise UnoQPinError(pin, -errno.EPERM, f"Pin {pin} is not started")
+            if entry.desired is None:
+                raise UnoQPinError(pin, -errno.EPERM, f"Pin {pin} is an input")
             error, entry.error = entry.error, None
             entry.desired = value
             self.writes += 1
             self._cond.notify()
         if error is not None:
             raise error
+
+    def call(self, method: str, *params: Any) -> Any:
+        """
+        A direct call on the writer's connection, for reads such as
+        digital_read that must wait for the answer.
+        :except: UnoQBridgeError on a remote error or a timeout
+        """
+        return self._bridge.call(method, *params, timeout=self._timeout)
 
     def close(self) -> None:
         """Stop the writer thread.  Pins keep their last values on the MCU."""
@@ -530,7 +547,7 @@ class UnoQPinWriter:
                     if self._closing:
                         return
                     batch = [(pin, e.desired) for pin, e in self._pins.items()
-                             if e.desired != e.acked]
+                             if e.desired is not None and e.desired != e.acked]
                     idle_for = time.monotonic() - self._last_sent
                     if batch or idle_for >= self.KEEP_ALIVE_S:
                         break
@@ -654,8 +671,93 @@ class UnoQPinWriter:
                                             f"{errno_name(rc)} ({rc})")
 
 
+#
+# ----- edges the MCU pushes -----
+#
+# The unoq_pins sketch counts edges on watched pins and pushes
+# pin_edges(pin, count, level) every 10 ms.  The bridge runs notification
+# handlers on its socket-reader thread, so a callback that itself called the
+# MCU -- InputPin.input(), as many on_input handlers do -- would wait forever
+# for a reply that only that thread can read.  So pushes are queued here and
+# the callbacks run on their own thread.
+#
+EdgeCallback = Callable[[int, int], None]     # (count, level)
+
+
+class _Provider(Protocol):
+    def provide(self, method: str, handler: Callable[..., Any]) -> None: ...
+
+    def unprovide(self, method: str) -> None: ...
+
+
+class UnoQEdgeListener:
+    """Routes the sketch's pin_edges pushes to per-pin callbacks."""
+
+    METHOD = "pin_edges"
+
+    def __init__(self, bridge: _Provider) -> None:
+        """
+        :except: UnoQBridgeError if the router refuses the registration
+        """
+        self._bridge = bridge
+        self._callbacks: Dict[int, EdgeCallback] = {}
+        self._lock = threading.Lock()
+        self._queue: "queue.Queue[Optional[Tuple[int, int, int]]]" = queue.Queue()
+        self._thread = threading.Thread(target=self._run, name="unoq-edges", daemon=True)
+        self._thread.start()
+        bridge.provide(self.METHOD, self._on_push)
+
+    def register(self, pin: int, callback: EdgeCallback) -> None:
+        with self._lock:
+            self._callbacks[pin] = callback
+
+    def unregister(self, pin: int) -> None:
+        with self._lock:
+            self._callbacks.pop(pin, None)
+
+    def close(self) -> None:
+        try:
+            self._bridge.unprovide(self.METHOD)
+        except Exception as e:
+            logger.debug(f"unprovide {self.METHOD}: {e}")
+        self._queue.put(None)
+        self._thread.join(timeout=2)
+
+    def _on_push(self, pin: int, count: int, level: int) -> None:
+        self._queue.put((pin, count, level))      # never block the reader
+
+    def _run(self) -> None:
+        while (item := self._queue.get()) is not None:
+            pin, count, level = item
+            with self._lock:
+                callback = self._callbacks.get(pin)
+            if callback is None:
+                continue
+            try:
+                callback(count, level)
+            except Exception as e:
+                logger.exception(f"Edge callback for pin {pin} failed: {e}")
+
+
 _writers: Dict[str, UnoQPinWriter] = {}
+_listeners: Dict[str, UnoQEdgeListener] = {}
 _writers_lock = threading.Lock()
+
+
+def shared_edge_listener(address: str = DEFAULT_ADDRESS) -> UnoQEdgeListener:
+    """
+    The process-wide pin_edges listener on the shared connection.  Only one
+    process at a time can receive pin_edges: the router routes a method to
+    one provider.
+    :except: UnoQBridgeError if the router cannot be reached or refuses
+    """
+    bridge = shared_bridge(address)
+    with _writers_lock:
+        existing = _listeners.get(address)
+        if existing is None:
+            existing = UnoQEdgeListener(bridge)
+            _listeners[address] = existing
+        return existing
 
 
 def shared_pin_writer(address: str = DEFAULT_ADDRESS) -> UnoQPinWriter:

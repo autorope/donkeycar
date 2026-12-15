@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 20 / 29 tasks.**
+**IN PROGRESS — 21 / 29 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓▓▓░░░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓▓▓▓░░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -955,11 +955,28 @@ another on D5 (or the car's ESC), and one jumper wire.
       counter ...)". The plan's `--hertz` was calibrate's `--pwmFreq`, and
       its D3 example was wrong as in 6.3: D3 has no floor. 151 tests pass
       on the Mac and the board; mypy reports nothing new.)
-- [ ] **6.8** Add `InputPinUnoQ`, `input_pin_by_id("UNOQ.D8", pull)` and the
+- [x] **6.8** Add `InputPinUnoQ`, `input_pin_by_id("UNOQ.D8", pull)` and the
       `UnoQInputPin` enum (Decision 10), over 6.4's batched edges.
       *Verify:* tests pass on Mac and board; `python -m donkeycar.parts.pins
       --out-pin UNOQ.D7 --in-pin UNOQ.D8 -int both` with a D7→D8 jumper counts
       every edge.
+      (Done 2026-12-15. `UnoQInputPin` (all 22 pins, with `board_pullup`
+      and `exti_partner`) and `InputPinUnoQ` in `pins.py`;
+      `input_pin_by_id` and `input_pin` accept UNOQ. Pull-down on D20/D21
+      is refused before any bridge traffic (F7); watching edges while the
+      shared-line partner watches is a `RuntimeError` naming it (Decision
+      7). `UnoQEdgeListener` in `unoq_bridge.py` receives `pin_edges` and
+      runs callbacks on its own thread, because the bridge delivers pushes
+      on its socket-reader thread, where an `on_input` that calls `input()`
+      (as the pins CLI's does) would wait forever for its own reply. Input
+      pins register their setup with the writer, so an MCU reset restores
+      the pull and the edge watching; found on the board that the writer
+      then also tried to *write* them (an `EPERM` warning), fixed: a pin
+      registered without a value is never written. Verified on the board:
+      `--out-pin UNOQ.D7 --in-pin UNOQ.D8 -int both` counted 30 of 30 edges
+      at 5 Hz and 120 of 120 at 20 Hz; A0 was refused while D8 watched;
+      after a watchdog reset D8 counted 20 of 20 again. 172 tests pass on
+      the Mac and the board; mypy reports nothing new.)
 - [ ] **6.9** Move the car onto the provider (Decision 3): add `rc_attach` to the
       sketch and point `UnoQRcHatController` at it; remove
       `DRIVE_TRAIN_TYPE = "UNOQ"`, `UnoQRcHatDriver` and

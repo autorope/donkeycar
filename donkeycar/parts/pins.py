@@ -27,6 +27,9 @@ Use PCA9685 on bus 0 at address 0x40, channel 7
 Use the Arduino UNO Q's header pin D7, by its silkscreen name
  pin = output_pin_by_id("UNOQ.D7")   # or output_pin_by_id(UnoQOutputPin.D7)
 
+Use the Arduino UNO Q's header pin D8 as an input with a pull-up
+ pin = input_pin_by_id("UNOQ.D8", PinPull.PULL_UP)
+
 Use the Arduino UNO Q's header pin D2 for a 60 Hz servo pulse
  pin = pwm_pin_by_id("UNOQ.D2", 60)  # or pwm_pin_by_id(UnoQPwmPin.D2, 60)
 
@@ -37,7 +40,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Self
 import logging
 
 if TYPE_CHECKING:
-    from donkeycar.parts.unoq_bridge import UnoQPinWriter
+    from donkeycar.parts.unoq_bridge import UnoQEdgeListener, UnoQPinWriter
 
 
 logger = logging.getLogger(__name__)
@@ -322,6 +325,9 @@ def input_pin_by_id(pin_id: str, pull: int = PinPull.PULL_NONE) -> InputPin:
         pin_number = int(parts[2])
         return input_pin(pin_provider, pin_number, pin_scheme=PinScheme.BCM, pull=pull)
 
+    if parts[0] == PinProvider.UNOQ:
+        return InputPinUnoQ(UnoQInputPin.of(pin_id), pull)
+
     raise ValueError(f"Unknown pin provider {parts[0]}")
 
 
@@ -348,6 +354,8 @@ def input_pin(
         if pin_scheme != PinScheme.BCM:
             raise ValueError("Pin scheme must be PinScheme.BCM for PIGPIO")
         return InputPinPigpio(pin_number, pull)
+    if pin_provider == PinProvider.UNOQ:
+        return InputPinUnoQ(UnoQInputPin.of_number(pin_number), pull)
     raise RuntimeError(f"UnknownPinProvider ({pin_provider})")
 
 
@@ -1019,10 +1027,21 @@ _UNOQ_NUMBERS = {**{f"D{n}": n for n in range(14)},
                  **{f"A{n}": 14 + n for n in range(6)},
                  "D20": 20, "D21": 21}
 
-# The sketch's pin_mode values for an output pin
-_UNOQ_OUTPUT_LOW = 1
-_UNOQ_OUTPUT_HIGH = 4
+# The sketch's pin_mode values
 _UNOQ_INPUT = 0
+_UNOQ_OUTPUT_LOW = 1
+_UNOQ_INPUT_PULLUP = 2
+_UNOQ_INPUT_PULLDOWN = 3
+_UNOQ_OUTPUT_HIGH = 4
+_UNOQ_PULL_MODE = {PinPull.PULL_NONE: _UNOQ_INPUT, PinPull.PULL_UP: _UNOQ_INPUT_PULLUP,
+                   PinPull.PULL_DOWN: _UNOQ_INPUT_PULLDOWN}
+
+# Header pins that share an STM32 EXTI line, so only one of each pair can
+# watch edges at a time (measured in task 6.1, §7.5).
+_UNOQ_EXTI_PAIRS = [("D0", "A3"), ("D1", "A2"), ("D3", "A5"),
+                    ("D5", "D20"), ("D6", "A4"), ("D8", "A0")]
+_UNOQ_EXTI_PARTNER = {**{a: b for a, b in _UNOQ_EXTI_PAIRS},
+                      **{b: a for a, b in _UNOQ_EXTI_PAIRS}}
 
 
 class _UnoQPin(StrEnum):
@@ -1078,6 +1097,43 @@ class UnoQOutputPin(_UnoQPin):
     A5 = "UNOQ.A5"
     D20 = "UNOQ.D20"
     D21 = "UNOQ.D21"
+
+
+class UnoQInputPin(_UnoQPin):
+    """UNO Q header pin that can be a digital input."""
+    D0 = "UNOQ.D0"
+    D1 = "UNOQ.D1"
+    D2 = "UNOQ.D2"
+    D3 = "UNOQ.D3"
+    D4 = "UNOQ.D4"
+    D5 = "UNOQ.D5"
+    D6 = "UNOQ.D6"
+    D7 = "UNOQ.D7"
+    D8 = "UNOQ.D8"
+    D9 = "UNOQ.D9"
+    D10 = "UNOQ.D10"
+    D11 = "UNOQ.D11"
+    D12 = "UNOQ.D12"
+    D13 = "UNOQ.D13"
+    A0 = "UNOQ.A0"
+    A1 = "UNOQ.A1"
+    A2 = "UNOQ.A2"
+    A3 = "UNOQ.A3"
+    A4 = "UNOQ.A4"
+    A5 = "UNOQ.A5"
+    D20 = "UNOQ.D20"
+    D21 = "UNOQ.D21"
+
+    @property
+    def board_pullup(self) -> bool:
+        """D20/D21 are the I2C pins, pulled up on the board: no pull-down."""
+        return self.name in ("D20", "D21")
+
+    @property
+    def exti_partner(self) -> Optional["UnoQInputPin"]:
+        """The pin sharing this one's interrupt line, if any."""
+        partner = _UNOQ_EXTI_PARTNER.get(self.name)
+        return UnoQInputPin[partner] if partner else None
 
 
 # The PWM pins' timers, measured in task 6.1 (ARDUINO_UNO_Q_PLAN.md, §7.5).
@@ -1303,6 +1359,128 @@ class PwmPinUnoQ(PwmPin):
         self._state = duty
 
 
+class InputPinUnoQ(InputPin):
+    """
+    Digital input on an Arduino UNO Q header pin.
+    input() asks the MCU (one bridge round trip, ~8 ms).  Edges for on_input
+    are counted on the MCU and pushed every 10 ms, so on_input is called once
+    per edge but up to ~20 ms late and in bursts: right for counting
+    (encoders), wrong for timing pulses.
+    """
+    def __init__(self, pin: UnoQInputPin, pull: int = PinPull.PULL_NONE,
+                 writer: Optional["UnoQPinWriter"] = None,
+                 listener: Optional["UnoQEdgeListener"] = None) -> None:
+        """
+        :param pin: which header pin
+        :param pull: PinPull value
+        :param writer: pin writer whose connection to use, and which sets the
+                       pin up again after an MCU reset; default the shared one
+        :param listener: where edges arrive; default the shared one
+        :except: ValueError for an unknown pull, or a pull-down on D20/D21,
+                 whose board pull-ups beat it; checked before bridge traffic
+        """
+        super().__init__()
+        if pull not in _UNOQ_PULL_MODE:
+            raise ValueError(f"InputPin {pin.value!r}: unknown pull {pull!r}")
+        if pull == PinPull.PULL_DOWN and pin.board_pullup:
+            raise ValueError(f"InputPin {pin.value!r} cannot use PULL_DOWN: it has a pull-up on the board "
+                             f"(it is an I2C pin), which an internal pull-down cannot overcome.")
+        self.pin = pin
+        self.pin_number = pin.number
+        self.pull = pull
+        self._writer = writer
+        self._listener = listener
+        self._on_input: Optional[Callable[[], Any]] = None
+        self._started = False
+        self._state = PinState.NOT_STARTED
+
+    def start(self, on_input: Optional[Callable[[], Any]] = None, edge: int = PinEdge.RISING) -> None:
+        """
+        :param on_input: no-arg function called once per matching edge, or
+                         None to only read the pin
+        :param edge: PinEdge value
+        :except: RuntimeError if already started, or if on_input is given
+                 and this pin's interrupt-line partner is already watching
+                 edges; UnoQBridgeError if the router or the unoq_pins
+                 sketch does not answer
+        """
+        if self._started:
+            raise RuntimeError(f"Attempt to start InputPin {self.pin.value!r} that is already started.")
+        if on_input is not None and edge not in (PinEdge.RISING, PinEdge.FALLING, PinEdge.BOTH):
+            raise ValueError(f"InputPin {self.pin.value!r}: unknown edge {edge!r}")
+        from donkeycar.parts.unoq_bridge import UnoQPinError, shared_edge_listener, shared_pin_writer
+        if self._writer is None:
+            self._writer = shared_pin_writer()
+        setup = [("pin_mode", (self.pin_number, _UNOQ_PULL_MODE[self.pull]))]
+        if on_input is not None:
+            if self._listener is None:
+                self._listener = shared_edge_listener()
+            self._on_input = on_input
+            self._listener.register(self.pin_number, self._on_edges)
+            setup.append(("watch_edges", (self.pin_number, edge)))
+        try:
+            # Registered with the writer so an MCU reset sets it up again;
+            # with no value, it is never written.
+            self._writer.start_pin(self.pin_number, setup, None)
+        except UnoQPinError as e:
+            if self._listener is not None:
+                self._listener.unregister(self.pin_number)
+            self._writer.stop_pin(self.pin_number, [("pin_mode", (self.pin_number, _UNOQ_INPUT))])
+            partner = self.pin.exti_partner
+            if e.code == _UNOQ_EBUSY and partner is not None:
+                raise RuntimeError(
+                    f"InputPin {self.pin.value!r} cannot watch edges while {partner.value!r} does: "
+                    f"they share an interrupt line, so only one of them can at a time.") from e
+            raise
+        self._started = True
+        self._state = self.input()
+        logger.info(f"InputPin {self.pin.value!r} started.")
+
+    def _on_edges(self, count: int, level: int) -> None:
+        if not self._started:
+            return
+        self._state = level
+        callback = self._on_input
+        if callback is not None:
+            for _ in range(count):
+                callback()
+
+    def stop(self) -> None:
+        """Stop watching edges; the pin stays an input, without pull."""
+        if not self._started:
+            return
+        self._started = False
+        self._state = PinState.NOT_STARTED
+        if self._listener is not None:
+            self._listener.unregister(self.pin_number)
+        self._on_input = None
+        assert self._writer is not None
+        try:
+            self._writer.stop_pin(self.pin_number, [("pin_mode", (self.pin_number, _UNOQ_INPUT))])
+        except Exception as e:
+            logger.warning(f"InputPin {self.pin.value!r}: could not release the pin: {e}")
+        logger.info(f"InputPin {self.pin.value!r} stopped.")
+
+    def state(self) -> int:
+        return self._state
+
+    def input(self) -> int:
+        """
+        Read the pin now (a bridge round trip).
+        :return: PinState.LOW/HIGH, or PinState.NOT_STARTED if not started
+        """
+        if not self._started:
+            return PinState.NOT_STARTED
+        assert self._writer is not None
+        level = self._writer.call("digital_read", self.pin_number)
+        if level < 0:
+            from donkeycar.parts.unoq_bridge import UnoQPinError, errno_name
+            raise UnoQPinError(self.pin_number, level,
+                               f"MCU refused digital_read on {self.pin.value!r}: {errno_name(level)} ({level})")
+        self._state = level
+        return level
+
+
 if __name__ == '__main__':
     import argparse
     import sys
@@ -1338,7 +1516,7 @@ if __name__ == '__main__':
                         help="ttl output pin id, like 'PCA9685:1:60.13' or 'RPI_GPIO.BOARD.35' or 'RPI_GPIO.BCM.13' or 'UNOQ.D7'")
 
     parser.add_argument("-i", "--in-pin", type=str, default=None,
-                        help="ttl input pin id, like 'RPI_GPIO.BOARD.35' or 'RPI_GPIO.BCM.19'")
+                        help="ttl input pin id, like 'RPI_GPIO.BOARD.35' or 'RPI_GPIO.BCM.19' or 'UNOQ.D8'")
     parser.add_argument("-pu", "--pull", type=str, choices=['up', 'down', 'none'], default='none',
                         help="input pin pullup, one of 'up', 'down', 'none'")
     parser.add_argument("-int", "--interrupt", type=str, choices=['falling', 'rising', 'both', 'none'], default='none',

@@ -7,10 +7,13 @@ import pytest
 pytest.importorskip("msgpack")
 
 from donkeycar.parts.pins import (  # noqa: E402
-    OutputPinUnoQ, PinProvider, PinState, PwmPinUnoQ, UnoQOutputPin,
-    UnoQPwmPin, output_pin, output_pin_by_id, pwm_pin, pwm_pin_by_id,
+    InputPinUnoQ, OutputPinUnoQ, PinEdge, PinProvider, PinPull, PinState,
+    PwmPinUnoQ, UnoQInputPin, UnoQOutputPin, UnoQPwmPin, input_pin,
+    input_pin_by_id, output_pin, output_pin_by_id, pwm_pin, pwm_pin_by_id,
 )
-from donkeycar.parts.unoq_bridge import UnoQPinWriter  # noqa: E402
+from donkeycar.parts.unoq_bridge import (  # noqa: E402
+    UnoQEdgeListener, UnoQPinWriter,
+)
 
 from .unoq_fake import FakeMCU, wait_until  # noqa: E402
 
@@ -331,3 +334,169 @@ def test_pwm_stop(d2, mcu):
     assert mcu.named("pwm_stop") == [(2,)]
     assert 2 not in mcu.started
     d2.stop()                                   # harmless
+
+
+#
+# ----- inputs -----
+#
+@pytest.fixture
+def listener(mcu):
+    edges = UnoQEdgeListener(mcu)
+    yield edges
+    edges.close()
+
+
+def in_pin(name, writer, listener, pull=PinPull.PULL_NONE):
+    return InputPinUnoQ(UnoQInputPin[name], pull, writer, listener)
+
+
+def test_every_header_pin_can_be_an_input():
+    assert [m.name for m in UnoQInputPin] == ALL_22
+
+
+def test_exti_partners_are_the_measured_pairs():
+    pairs = {m.name: m.exti_partner.name for m in UnoQInputPin if m.exti_partner}
+    assert pairs == {"D0": "A3", "A3": "D0", "D1": "A2", "A2": "D1",
+                     "D3": "A5", "A5": "D3", "D5": "D20", "D20": "D5",
+                     "D6": "A4", "A4": "D6", "D8": "A0", "A0": "D8"}
+
+
+def test_input_pin_by_id_makes_an_unoq_pin_without_bridge_traffic(no_bridge):
+    pin = input_pin_by_id("UNOQ.D8", PinPull.PULL_UP)
+    assert isinstance(pin, InputPinUnoQ)
+    assert (pin.pin, pin.pull) == (UnoQInputPin.D8, PinPull.PULL_UP)
+    assert pin.input() == PinState.NOT_STARTED
+    assert input_pin(PinProvider.UNOQ, 14).pin is UnoQInputPin.A0
+
+
+@pytest.mark.parametrize("pin_id", ["UNOQ.D20", "UNOQ.D21"])
+def test_pull_down_on_the_i2c_pins_is_refused(no_bridge, pin_id):
+    """F7: the board's pull-ups beat the internal pull-down."""
+    with pytest.raises(ValueError) as e:
+        input_pin_by_id(pin_id, PinPull.PULL_DOWN)
+    assert "pull-up on the board" in str(e.value)
+    input_pin_by_id(pin_id, PinPull.PULL_UP)
+
+
+def test_a_bad_input_id_is_refused(no_bridge):
+    with pytest.raises(ValueError) as e:
+        input_pin_by_id("UNOQ.D22")
+    assert "Valid: D0" in str(e.value)
+
+
+@pytest.mark.parametrize("pull,mode", [
+    (PinPull.PULL_NONE, 0), (PinPull.PULL_UP, 2), (PinPull.PULL_DOWN, 3),
+])
+def test_start_sets_the_pull_and_reads_the_pin(writer, listener, mcu, pull, mode):
+    mcu.levels[8] = 1
+    pin = in_pin("D8", writer, listener, pull)
+    pin.start()
+    assert mcu.modes[8] == mode
+    assert pin.state() == PinState.HIGH
+    assert 8 not in mcu.watched                 # no on_input, no edges
+
+
+def test_input_reads_the_mcu_each_time(writer, listener, mcu):
+    pin = in_pin("D8", writer, listener)
+    pin.start()
+    mcu.levels[8] = 1
+    assert pin.input() == PinState.HIGH
+    mcu.levels[8] = 0
+    assert pin.input() == PinState.LOW
+    assert pin.state() == PinState.LOW
+
+
+@pytest.mark.parametrize("edge", [PinEdge.RISING, PinEdge.FALLING, PinEdge.BOTH])
+def test_on_input_starts_edge_watching(writer, listener, mcu, edge):
+    pin = in_pin("D8", writer, listener)
+    pin.start(on_input=lambda: None, edge=edge)
+    assert mcu.watched == {8: edge}
+
+
+def test_on_input_is_called_once_per_counted_edge(writer, listener, mcu):
+    calls = []
+    pin = in_pin("D8", writer, listener)
+    pin.start(on_input=lambda: calls.append(1), edge=PinEdge.BOTH)
+    mcu.push_edges(8, 3, 1)
+    mcu.push_edges(8, 2, 0)
+    mcu.push_edges(7, 5, 1)                     # another pin's edges: ignored
+    assert wait_until(lambda: len(calls) == 5)
+    assert pin.state() == PinState.LOW          # the level pushed last
+
+
+def test_on_input_may_read_the_pin(writer, listener, mcu):
+    """
+    The pins CLI's on_input calls input(): that is a bridge call, which must
+    not run on the thread that delivers bridge replies.
+    """
+    seen = []
+    pin = in_pin("D8", writer, listener)
+    pin.start(on_input=lambda: seen.append(pin.input()), edge=PinEdge.RISING)
+    mcu.levels[8] = 1
+    mcu.push_edges(8, 1, 1)
+    assert wait_until(lambda: seen == [PinState.HIGH])
+
+
+def test_a_failing_callback_does_not_stop_later_edges(writer, listener, mcu):
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+    pin = in_pin("D8", writer, listener)
+    pin.start(on_input=flaky)
+    mcu.push_edges(8, 1, 1)
+    mcu.push_edges(8, 1, 1)
+    assert wait_until(lambda: len(calls) == 2)
+
+
+def test_watching_a_pin_whose_partner_watches_is_a_runtime_error(writer, listener, mcu):
+    """Decision 7: D8 and A0 share EXTI line 4."""
+    in_pin("D8", writer, listener).start(on_input=lambda: None)
+    a0 = in_pin("A0", writer, listener)
+    with pytest.raises(RuntimeError) as e:
+        a0.start(on_input=lambda: None)
+    assert "UNOQ.D8" in str(e.value) and "interrupt line" in str(e.value)
+    assert a0.state() == PinState.NOT_STARTED
+    a0.start()                                  # reading without edges is fine
+
+
+def test_a_partner_can_watch_after_the_other_stops(writer, listener, mcu):
+    d8 = in_pin("D8", writer, listener)
+    d8.start(on_input=lambda: None)
+    d8.stop()
+    in_pin("A0", writer, listener).start(on_input=lambda: None)
+    assert mcu.watched == {14: PinEdge.RISING}
+
+
+def test_stop_stops_edges_and_callbacks(writer, listener, mcu):
+    calls = []
+    pin = in_pin("D8", writer, listener)
+    pin.start(on_input=lambda: calls.append(1))
+    pin.stop()
+    assert 8 not in mcu.watched and mcu.modes[8] == 0
+    assert pin.state() == PinState.NOT_STARTED
+    assert pin.input() == PinState.NOT_STARTED
+    mcu.handlers["pin_edges"](8, 4, 1)          # a push already on its way
+    import time
+    time.sleep(0.05)
+    assert calls == []
+    pin.stop()                                  # harmless
+
+
+def test_starting_an_input_twice_raises(writer, listener):
+    pin = in_pin("D8", writer, listener)
+    pin.start()
+    with pytest.raises(RuntimeError):
+        pin.start()
+
+
+def test_an_mcu_reset_sets_the_input_and_its_edges_up_again(writer, listener, mcu):
+    pin = in_pin("D8", writer, listener, PinPull.PULL_UP)
+    pin.start(on_input=lambda: None, edge=PinEdge.BOTH)
+    mcu.reset()
+    assert wait_until(lambda: mcu.watched == {8: PinEdge.BOTH} and mcu.modes.get(8) == 2)
+    import time
+    time.sleep(0.15)
+    assert mcu.named("pin_write_many") == []    # an input is never written
