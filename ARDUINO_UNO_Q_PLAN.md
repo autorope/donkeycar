@@ -496,11 +496,42 @@ direction pays it.
         batches disturb the speed. Add an encoder section to the setup guide.
         *Verify:* ticks counted equal pulses sent, at every rate the guide
         claims; repeated after an MCU reset.
-  - [ ] **5.8.4** Quadrature encoders, so direction is measured rather than
-        guessed from the throttle. Needs a new sketch call and an encoder part.
-        *Design needs Ed's sign-off first.*
-        *Verify:* on the board, with the data pin held high the count rises by
-        the pulses sent, and with it held low it falls by the same.
+  - [ ] **5.8.4** Debounced counting for mechanical encoders (Ed, 2026-12-15:
+        offer it as an option, chosen by the kind of encoder). See the design
+        below. *Design needs Ed's sign-off first.*
+        *Verify:* on the board, D7 sends pulses with bursts of bounce added to
+        both edges: the mechanical kind counts exactly the pulses sent, the
+        optical kind over-counts. Both at once on two pins; RC widths and
+        bridge round trips no worse while it polls.
+  - [ ] **5.8.5** Quadrature encoders, so direction is measured rather than
+        guessed from the throttle, in both kinds. Needs a new sketch call and
+        an encoder part. *Design needs Ed's sign-off first.*
+        *Verify:* optical: with the data pin held high the count rises by the
+        pulses sent, and held low it falls by the same. Mechanical: a
+        generated two-pin sequence with bounce counts exactly, both ways.
+
+  **Design for 5.8.4 (proposed).**
+  - A setting, `ENCODER_SENSOR = "OPTICAL"` (default; also for Hall sensors)
+    or `"MECHANICAL"`. Optical counts interrupts, as now. Mechanical uses the
+    method in the `#else` blocks of the two sketches: sample the pin every
+    100 us into a 16-bit history, and accept a change only after 15 equal
+    samples in a row (1.5 ms).
+  - Those sketches poll from `loop()`. Here `loop()` also runs the bridge
+    calls, which would leave gaps, so a Zephyr kernel timer samples instead.
+    Core 1.1.0 exports `k_timer_init`/`k_timer_start` to sketches and its
+    kernel tick is exactly 100 us (10000 per second). It runs only while a
+    mechanical encoder is in use.
+  - Count one tick per pulse, on the debounced rising edge. `mono_encoder`
+    counts both edges in this mode but one in interrupt mode; counting one in
+    both means `ENCODER_PPR` does not depend on the kind.
+  - Limit: each level must last about 1.6 ms, so about 312 pulses per second
+    at an even duty cycle. With 20 pulses per turn and the templates' 31.5 mm
+    wheel radius that is about 3 m/s.
+  - Polling needs no interrupt line, so the EXTI pairs do not restrict
+    mechanical encoders.
+  - Only `UNOQ` pins offer it. `"MECHANICAL"` with another provider's pin is
+    an error at startup, not a silent fall-back to undebounced counting.
+    (`ENCODER_DEBOUNCE_NS` exists but `GpioEncoder` ignores it.)
 
   `arduino/mono_encoder/` and `arduino/quadrature_encoder/` are the models:
   - Both handle one or two encoders. They cannot run here as they are: they
@@ -515,8 +546,10 @@ direction pays it.
     partners (§7.5), and the data pins can be any input.
   - On a differential drive the right encoder faces the other way, so its
     clock and data wires are swapped.
-  - Neither debounces in interrupt mode. `unoq_pins` does not either, so
-    mechanical encoders are out of scope; optical and Hall ones are fine.
+  - Interrupt mode does not debounce, so it suits optical and Hall encoders.
+    Without `USE_ENCODER_INTERRUPTS` both sketches poll and debounce, which
+    suits mechanical ones: mono by the sample history above, quadrature by
+    following the four-step cycle and counting only complete cycles.
 
 ### 6.5 Verified against real hardware
 
