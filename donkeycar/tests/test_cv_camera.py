@@ -1,8 +1,9 @@
-"""CvCam, and the template's choice of camera for it."""
+"""CvCam, and the template's choice of camera for CVCAM and WEBCAM."""
 import types
 
 import numpy as np
 
+from donkeycar.parts import camera as camera_parts
 from donkeycar.parts import cv as cv_parts
 from donkeycar.templates import complete
 
@@ -14,6 +15,15 @@ def test_cvcam_uses_the_configured_camera_index(monkeypatch):
                                 IMAGE_W=160, IMAGE_H=120, IMAGE_DEPTH=3)
     assert complete.get_camera(cfg) == "camera"
     assert made["iCam"] == 2
+
+
+def test_webcam_uses_the_configured_camera_index(monkeypatch):
+    made = {}
+    monkeypatch.setattr(camera_parts, "Webcam", lambda **kw: made.update(kw) or "camera")
+    cfg = types.SimpleNamespace(DONKEY_GYM=False, CAMERA_TYPE="WEBCAM", CAMERA_INDEX=2,
+                                IMAGE_W=160, IMAGE_H=120, IMAGE_DEPTH=3)
+    assert complete.get_camera(cfg) == "camera"
+    assert made["camera_index"] == 2
 
 
 class FakeCapture:
