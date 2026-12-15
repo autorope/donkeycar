@@ -500,7 +500,7 @@ direction pays it.
         offer it as an option, chosen by the kind of encoder). See the design
         below. *Design needs Ed's sign-off first.*
         *Verify:* on the board, D7 sends pulses with bursts of bounce added to
-        both edges: the mechanical kind counts exactly the pulses sent, the
+        both edges: the mechanical kind counts exactly two ticks per pulse, the
         optical kind over-counts. Both at once on two pins; RC widths and
         bridge round trips no worse while it polls.
   - [ ] **5.8.5** Quadrature encoders, so direction is measured rather than
@@ -521,11 +521,14 @@ direction pays it.
     Core 1.1.0 exports `k_timer_init`/`k_timer_start` to sketches and its
     kernel tick is exactly 100 us (10000 per second). It runs only while a
     mechanical encoder is in use.
-  - Count one tick per pulse, on the debounced rising edge. `mono_encoder`
-    counts both edges in this mode but one in interrupt mode; counting one in
-    both means `ENCODER_PPR` does not depend on the kind.
-  - Limit: each level must last about 1.6 ms, so about 312 pulses per second
-    at an even duty cycle. With 20 pulses per turn and the templates' 31.5 mm
+  - Count both debounced edges, as `mono_encoder` does in this mode (Ed,
+    2026-12-15): it doubles the resolution, e.g. from 20 to 40 ticks per turn
+    for the slotted wheel on the cheap yellow motors. Interrupt mode counts
+    one edge, so `ENCODER_PPR` depends on the mode: 20 slots is 20 with
+    interrupts and 40 debounced. Say so in the comments on both settings in
+    the templates and in the setup guide.
+  - Limit: each level must last about 1.6 ms, so about 625 ticks (312 pulses)
+    per second at an even duty cycle. With 20 pulses per turn and the templates' 31.5 mm
     wheel radius that is about 3 m/s.
   - Polling needs no interrupt line, so the EXTI pairs do not restrict
     mechanical encoders.
@@ -537,9 +540,9 @@ direction pays it.
   - Both handle one or two encoders. They cannot run here as they are: they
     report over a serial port and only one sketch can run on the MCU, so what
     carries over is the logic, into `unoq_pins`.
-  - Mono counts falling edges only (its header comment says both edges). One
-    edge per slot is also what `GpioEncoder` counts (rising), so a 20-slot
-    disc is `ENCODER_PPR = 20`.
+  - Mono counts one edge per slot (falling) with interrupts, as `GpioEncoder`
+    does (rising), so a 20-slot disc is `ENCODER_PPR = 20`. When polling it
+    counts both edges, so the same disc is 40.
   - Quadrature interrupts on the falling clock edge and reads the data pin:
     high adds a tick, low subtracts one. So only the clock pin needs an
     interrupt line; the two clock pins of a pair of encoders must not be EXTI
