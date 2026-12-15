@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 17 / 29 tasks.**
+**IN PROGRESS — 18 / 29 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓░░░░░░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓░░░░░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -600,9 +600,14 @@ Proposed; each needs Ed's sign-off before the commit that depends on it.
     (the router answers "method not found") or a hung MCU (timeout) comes
     back to Python. Because the writer is asynchronous, an error is reported
     one write late: it is logged at once, and raised as an exception from
-    that pin's next `output()` / `duty_cycle()`. A batch-wide failure
-    (timeout, closed bridge) is raised from the next write to every pin in
-    that batch.
+    that pin's next `output()` / `duty_cycle()`. *Amended in 6.5, with Ed's
+    approval:* a call that fails outright (timeout, an MCU restarting,
+    a closed bridge) is **not** raised. It is logged once per outage, with a
+    second line when the MCU answers again, and the writer delivers each
+    pin's latest value as soon as it does. Raising it would end a threaded
+    part such as `PWMThrottle`, whose `update()` loop has no `try`, and the
+    writer would then hold that part's last throttle, with keep-alives
+    stopping the failsafe from ever tripping (F15).
   - **MCU resets are noticed.** Each `pin_write_many` and `keep_alive` reply
     starts `[boot, trips]`: the sketch's boot counter, then its count of
     Decision 4 trips. If `trips` changes, the MCU zeroed the PWM pins and the
@@ -786,6 +791,18 @@ analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
   ~7.7 ms per round trip (130 `pin_write_many`/s), against 5.8 ms with
   `provide`. Still far more than a 30 Hz loop needs; 6.5's target of
   ~170 calls/s becomes ~130/s.
+- **F15. One exception ends a threaded drive part for good.**
+  `PWMSteering.update()` and `PWMThrottle.update()` (`parts/actuator.py`)
+  are `while self.running: self.controller.set_pulse(self.pulse)` with no
+  `try`, and `Vehicle` runs them as bare threads, so an exception from a
+  pin write ends the thread silently. In the first 6.5 reset run the
+  writer raised "not delivered" errors to its callers during an MCU reset
+  (23 in 60 s). In a car that would have ended the throttle thread while
+  the writer kept sending its last value, and kept the MCU's failsafe fed.
+  Hence the amendment to Decision 6. The same run found that the batch
+  which discovers a reset is refused by pins the MCU has forgotten
+  (`EPERM`); those refusals are now ignored, since the writer sets the pins
+  up again and resends.
 - **F14. Ed's servos hold position on signal loss.** After `kill -9` of the
   host, the sketch stopped the pulses within 0.5 s (verified with D7's
   pulses read on D8 through a jumper: high in 24 of 300 samples while
@@ -865,7 +882,7 @@ another on D5 (or the car's ESC), and one jumper wire.
       output is refused (`-1`), and `pin_mode` or `pwm_set` on a watched pin
       stops watching it. `pin_state` now reports the watched edge, and
       `get_stats` the edges pushed.)
-- [ ] **6.5** Add the writer thread (Decisions 5 and 6) to the shared bridge
+- [x] **6.5** Add the writer thread (Decisions 5 and 6) to the shared bridge
       in `unoq_bridge.py`: change-only, latest-wins, one `pin_write_many` per
       batch, paced by replies, 100 ms keep-alive, deferred errors, and
       re-applying pin setup when the boot counter changes. Tests against a
@@ -877,6 +894,19 @@ another on D5 (or the car's ESC), and one jumper wire.
       one per round trip, ~130/s, F13), and the servos follow; resetting
       the MCU mid-run (reflash the sketch) logs the reset and the servos
       resume.
+      (Done 2026-12-15. `UnoQPinWriter` and `shared_pin_writer()` in
+      `unoq_bridge.py`, with `UnoQPinError` and 22 tests against a fake MCU,
+      including that a 0.3 s round trip never blocks `write()`, that ten
+      writes during one round trip send only the last, and that a reset
+      replays each pin's setup. On the board, three threads writing D2, D5
+      and D7 in tight loops made ~35,000 writes/s, sent as ~135
+      `pin_write_many`/s (348–401 writes per call), with the servos
+      sweeping smoothly. A reflash mid-run (no answer for ~8 s) and a
+      watchdog reset via `debug_hang` were each logged once, then the writer
+      set the pins up again (boot 8 → 9 → 10) and the servos resumed by
+      themselves, as Ed watched; 0 write errors after the Decision 6
+      amendment (F15), and the final values on the MCU matched the last
+      written. 84 tests pass on the Mac and the board; mypy clean.)
 - [ ] **6.6** Add `PinProvider.UNOQ` and `OutputPinUnoQ` to `pins.py`, with
       `output_pin_by_id("UNOQ.D7")`, the `UnoQOutputPin` enum (Decision 10),
       writes through the 6.5 writer, and tests against a fake bridge (including:
