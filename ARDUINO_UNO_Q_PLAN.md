@@ -497,30 +497,32 @@ direction pays it.
         *Verify:* ticks counted equal pulses sent, at every rate the guide
         claims; repeated after an MCU reset.
   - [ ] **5.8.4** Debounced counting for mechanical encoders (Ed, 2026-12-15:
-        offer it as an option, chosen by the kind of encoder). See the design
-        below. *Design needs Ed's sign-off first.*
+        offer it as an option). See the design below.
         *Verify:* on the board, D7 sends pulses with bursts of bounce added to
-        both edges: the mechanical kind counts exactly two ticks per pulse, the
-        optical kind over-counts. Both at once on two pins; RC widths and
+        both edges: `DEBOUNCED` counts exactly two ticks per pulse,
+        `INTERRUPT` over-counts. Both at once on two pins; RC widths and
         bridge round trips no worse while it polls.
   - [ ] **5.8.5** Quadrature encoders, so direction is measured rather than
-        guessed from the throttle, in both kinds. Needs a new sketch call and
+        guessed from the throttle, in both modes. Needs a new sketch call and
         an encoder part. *Design needs Ed's sign-off first.*
-        *Verify:* optical: with the data pin held high the count rises by the
-        pulses sent, and held low it falls by the same. Mechanical: a
+        *Verify:* `INTERRUPT`: with the data pin held high the count rises by the
+        pulses sent, and held low it falls by the same. `DEBOUNCED`: a
         generated two-pin sequence with bounce counts exactly, both ways.
 
-  **Design for 5.8.4 (proposed).**
-  - A setting, `ENCODER_SENSOR = "OPTICAL"` (default; also for Hall sensors)
-    or `"MECHANICAL"`. Optical counts interrupts, as now. Mechanical uses the
-    method in the `#else` blocks of the two sketches: sample the pin every
-    100 us into a 16-bit history, and accept a change only after 15 equal
-    samples in a row (1.5 ms).
+  **Design for 5.8.4 (approved by Ed, 2026-12-15).**
+  - A setting, `ENCODER_MODE = "INTERRUPT"` (default) or `"DEBOUNCED"`. Named
+    for the method, not the sensor: the slotted wheels on the cheap yellow
+    motors are optical but want the debounced mode. `INTERRUPT` counts
+    interrupts, as now, for fast clean signals (high-resolution optical and
+    Hall encoders). `DEBOUNCED`, for slower or noisy ones (mechanical
+    encoders, slotted wheels), uses the method in the `#else` blocks of the
+    two sketches: sample the pin every 100 us into a 16-bit history, and
+    accept a change only after 15 equal samples in a row (1.5 ms).
   - Those sketches poll from `loop()`. Here `loop()` also runs the bridge
     calls, which would leave gaps, so a Zephyr kernel timer samples instead.
     Core 1.1.0 exports `k_timer_init`/`k_timer_start` to sketches and its
     kernel tick is exactly 100 us (10000 per second). It runs only while a
-    mechanical encoder is in use.
+    debounced encoder is in use.
   - Count both debounced edges, as `mono_encoder` does in this mode (Ed,
     2026-12-15): it doubles the resolution, e.g. from 20 to 40 ticks per turn
     for the slotted wheel on the cheap yellow motors. Interrupt mode counts
@@ -531,8 +533,8 @@ direction pays it.
     per second at an even duty cycle. With 20 pulses per turn and the templates' 31.5 mm
     wheel radius that is about 3 m/s.
   - Polling needs no interrupt line, so the EXTI pairs do not restrict
-    mechanical encoders.
-  - Only `UNOQ` pins offer it. `"MECHANICAL"` with another provider's pin is
+    debounced encoders.
+  - Only `UNOQ` pins offer it. `"DEBOUNCED"` with another provider's pin is
     an error at startup, not a silent fall-back to undebounced counting.
     (`ENCODER_DEBOUNCE_NS` exists but `GpioEncoder` ignores it.)
 
