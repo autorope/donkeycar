@@ -470,8 +470,50 @@ direction pays it.
 - [x] **5.7** Measure the real drive loop with the bridge drive train and
       confirm 20 Hz holds. (**19.93 Hz** over 400 loops; recording at
       **19.8 Hz**, 200 frames in 10.1 s.)
-- [ ] **5.8** Wire encoders, as the RC hat does, and feed donkeycar's
-      odometry parts.
+- **5.8** Wheel encoders on header pins, feeding donkeycar's odometry parts
+  (`BicyclePose` for one encoder, `UnicyclePose` for two). One commit each:
+  - [ ] **5.8.1** Make `GpioEncoder` start on any `InputPin`. Its log messages
+        read `pin_scheme_str`, which only the `RPI_GPIO` pins have, so it
+        raises `AttributeError` on `UNOQ` and `PIGPIO` pins.
+        *Verify:* unit tests start, count and stop an encoder on a `UNOQ` pin
+        (fake MCU) and on a minimal `InputPin`; they fail before the fix.
+  - [ ] **5.8.2** Settings. `cfg_complete.py` lacks most of what the pose parts
+        read (`HAVE_ODOM_2`, `ENCODER_PPR`, `TACHOMETER_MODE`, `WHEEL_RADIUS`
+        and others), so `HAVE_ODOM = True` cannot work there. Both templates
+        default `ODOM_PIN` to a bare number, but `input_pin_by_id` needs a
+        pin-id string. Add a pull setting, default none (today's behaviour).
+        The pose parts have no `shutdown`, so encoders are never stopped: add
+        one.
+        *Verify:* unit tests build both pose parts from each template's
+        config with `UNOQ` pins and the fake MCU, and check the pull and stop.
+  - [ ] **5.8.3** Measure one and two single-channel encoders on the board, with
+        the D7 to D8 jumper as a stand-in: D7 makes pulses at a known rate.
+        A second encoder needs a second jumper. Find the highest rate counted
+        without loss while a 30 Hz drive loop runs, and how much the 10 ms
+        batches disturb the speed. Add an encoder section to the setup guide.
+        *Verify:* ticks counted equal pulses sent, at every rate the guide
+        claims; repeated after an MCU reset.
+  - [ ] **5.8.4** Quadrature encoders, so direction is measured rather than
+        guessed from the throttle. Needs a new sketch call and an encoder part.
+        *Design needs Ed's sign-off first.*
+        *Verify:* on the board, with the data pin held high the count rises by
+        the pulses sent, and with it held low it falls by the same.
+
+  `arduino/mono_encoder/` and `arduino/quadrature_encoder/` are the models:
+  - Both handle one or two encoders. They cannot run here as they are: they
+    report over a serial port and only one sketch can run on the MCU, so what
+    carries over is the logic, into `unoq_pins`.
+  - Mono counts falling edges only (its header comment says both edges). One
+    edge per slot is also what `GpioEncoder` counts (rising), so a 20-slot
+    disc is `ENCODER_PPR = 20`.
+  - Quadrature interrupts on the falling clock edge and reads the data pin:
+    high adds a tick, low subtracts one. So only the clock pin needs an
+    interrupt line; the two clock pins of a pair of encoders must not be EXTI
+    partners (§7.5), and the data pins can be any input.
+  - On a differential drive the right encoder faces the other way, so its
+    clock and data wires are swapped.
+  - Neither debounces in interrupt mode. `unoq_pins` does not either, so
+    mechanical encoders are out of scope; optical and Hall ones are fine.
 
 ### 6.5 Verified against real hardware
 
