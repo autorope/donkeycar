@@ -130,7 +130,8 @@ That is §6, and §2 explains where the Linux-side I2C work went.
 `PinProvider.RPI_GPIO` and `PinProvider.PIGPIO` are dead on this board. Only
 `PinProvider.PCA9685` is reachable. That is enough for
 `PWM_STEERING_THROTTLE` (a standard RC car: servo + ESC on a PCA9685), which
-is the target configuration. Native GPIO is deferred to Phase 4.
+is the target configuration. (Since then, Phase 6 added `PinProvider.UNOQ`
+for the header pins; a provider for the SoC's own GPIO was dropped, see 4.2.)
 
 ### 1.4 The `unoq` extra
 
@@ -262,11 +263,10 @@ None of these block Phases 0–1, but all block Phase 3:
       sketch exposing `i2c_write` / `i2c_write_read` over the bridge, and a
       `busio.I2C`-compatible object on the Linux side, so `imu.py`,
       `lidar.py` and `oled.py` can work on this board.
-- [ ] **4.2** Add a libgpiod-backed `PinProvider` for `/dev/gpiochip*`, so
-      native GPIO input/output works on the Uno Q (§1.3c). (Narrowed by
-      Phase 6: the *header* pins are the MCU's and are covered there. This
-      task is now only for the SoC's own gpiochips, which have no header and
-      no known use on a car, so it may simply be dropped.)
+- **4.2** ~~Add a libgpiod-backed `PinProvider` for `/dev/gpiochip*`.~~
+  **Dropped (Ed, 2026-12-15).** The header pins belong to the MCU and the
+  `UNOQ` pin provider covers them (Phase 6). This would only have reached
+  the SoC's own gpiochips, which have no header and no known use on a car.
 
 ---
 
