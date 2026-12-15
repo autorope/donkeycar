@@ -1023,15 +1023,23 @@ another on D5 (or the car's ESC), and one jumper wire.
       (Repeated 2026-12-15 with a USB camera, `CVCAM` at 160x120: driving
       400 steps in 20.27 s (19.7 Hz) and 600 in 20.46 s (29.3 Hz); recording
       200 in 10.10 s (19.8 Hz) and 300 in 10.27 s (29.2 Hz). All 36 steering
-      readbacks right. **The loop rates hold, but the recorded images are
-      damaged**, so this does not show a usable recording. Found on the way:
+      readbacks right. **The loop rates held, but the recorded images were
+      damaged** until the board had a better power supply. Found on the way:
 
       - The camera (Macally mZoomCam, behind a hub) loses USB data. On its
         first port it opened 7 times in 24, with error -71 in the kernel log;
         on another port it opened 24 in 24 without errors, but `v4l2-ctl`
         shows nearly every raw (YUYV) frame short, and many MJPG frames end
         early. Torn pictures, and a green strip on all 205 images of the 30
-        Hz recording. Cause (camera, cable, hub or board) not yet known.
+        Hz recording. **Cause: the power supply.** The board and its hub
+        were fed from a Mac's USB-C port. After a move to a better supply
+        (and the reboot that took), same camera and hub port, 300 of 300 raw
+        frames were complete. Recording then gave 335 clean 160x120 images
+        at 19.7 Hz and 499 at 29.4 Hz, with no USB errors: a usable
+        recording.
+      - The camera's index changed with that reboot, from 2 to 0, trading
+        places with the board's video decoder. Check `CAMERA_INDEX` when the
+        camera will not open.
       - `complete.py` ignores `CAMERA_INDEX` for `CVCAM`, always opening
         `/dev/video0`, here the video decoder; these runs used a scratch
         `manage.py` that passes it. Since fixed.
