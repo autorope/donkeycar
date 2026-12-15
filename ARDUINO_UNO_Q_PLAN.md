@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 19 / 29 tasks.**
+**IN PROGRESS — 20 / 29 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓▓░░░░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓▓▓░░░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -396,7 +396,7 @@ first, and they are exactly the ones to avoid.
 > TIM3 and TIM4 are 32-bit on the STM32U585 (`IS_TIM_32B_COUNTER_INSTANCE`
 > in ST's `stm32u585xx.h`), so accepting a 10 s period was the driver being
 > right, not failing to validate. Measured on the pin, D3, D9 and D10 produce
-> exact 50 Hz / 60 Hz servo pulses. All 15 PWM-capable header pins do, given
+> exact 50 Hz / 60 Hz servo pulses. All 13 PWM-capable header pins do, given
 > the routing workaround in §7.5.
 
 **Use D2 (TIM2_CH2) for one channel and D5 (TIM1_CH4) for the other.** Both
@@ -654,7 +654,7 @@ Proposed; each needs Ed's sign-off before the commit that depends on it.
   timers (`-134`, `-ENOTSUP`, confirmed for every one of them), so the
   sketch passes that code back and the host raises it as `ValueError`; the
   `min_hz` on `UnoQPwmPin` (Decision 10) lets the provider refuse first,
-  with a message that says why. All 15 PWM pins handle donkeycar's 60 Hz.
+  with a message that says why. All 13 PWM pins handle donkeycar's 60 Hz.
   Timers are shared (§7.5), so two pins on one timer can only run at one
   frequency, as on a PCA9685. The Zephyr driver does not guard this: it
   writes the timer's one period register for any channel, so a second pin
@@ -669,7 +669,7 @@ Proposed; each needs Ed's sign-off before the commit that depends on it.
   `pwm_pin_by_id(UnoQPwmPin.D2)` and config can still say `"UNOQ.D2"`:
   `UnoQPwmPin.D2 == "UNOQ.D2"`. Membership comes from 6.1's measurements,
   not the datasheet: a pin is in an enum only if the matching check passed
-  on the board. That gives 22 output pins, 22 input pins and 15 PWM pins;
+  on the board. That gives 22 output pins, 22 input pins and 13 PWM pins;
   the lists are in §7.5. The enums also drive the provider's own checking:
   `pwm_pin_by_id("UNOQ.D4")` raises `ValueError` naming the pins that *can*
   do PWM, before any bridge traffic. Because PWM pins have frequency limits
@@ -931,13 +931,30 @@ another on D5 (or the car's ESC), and one jumper wire.
       and D8, through the jumper, counted all 30 edges; at 60 Hz, 348 of
       360 (F16). mypy reports nothing new in `pins.py` (22 older errors
       elsewhere in it).)
-- [ ] **6.7** Add `PwmPinUnoQ`, `pwm_pin_by_id("UNOQ.D2", hz)` and the
+- [x] **6.7** Add `PwmPinUnoQ`, `pwm_pin_by_id("UNOQ.D2", hz)` and the
       `UnoQPwmPin` enum with its per-pin `min_hz` (Decision 10); writes go
       through the 6.5 writer, and `start()` surfaces Decision 9's refusal as
       `ValueError`.
       *Verify:* tests pass on Mac and board; `donkey calibrate --pwm-pin
       UNOQ.D2` moves the servo; `--pwm-pin UNOQ.D3 --hertz 60` fails with a
       clear message.
+      (Done 2026-12-15. `UnoQPwmPin` (the 13 PWM pins, with `timer`,
+      `min_hz`, `max_hz` and `timer_partners`) and `PwmPinUnoQ` in
+      `pins.py`; `pwm_pin_by_id` and `pwm_pin` accept UNOQ. A frequency the
+      pin cannot make is refused in the constructor, before any bridge
+      traffic; a timer already running a partner pin at another frequency
+      is a `ValueError` from `start()` naming the partners. Duty goes to the
+      sketch in 1/65536ths. Corrected on the way: the "15 PWM pins" in this
+      plan, the setup guide and the sketch's comment were always the 13
+      listed. `donkey calibrate` now passes `--pwmFreq` to the pin; it
+      printed it but never used it, for every provider. Verified on the
+      board: `donkey calibrate --pwm-pin UNOQ.D2` and `UNOQ.D5` moved each
+      servo centre, one end, the other end and back (368, 246, 491, 368), as
+      Ed watched, twice; `--pwm-pin UNOQ.D5 --pwmFreq 30` exits with "cannot
+      run at 30 Hz: its timer, TIM1, allows 39..25000 Hz (TIM1 has a 16-bit
+      counter ...)". The plan's `--hertz` was calibrate's `--pwmFreq`, and
+      its D3 example was wrong as in 6.3: D3 has no floor. 151 tests pass
+      on the Mac and the board; mypy reports nothing new.)
 - [ ] **6.8** Add `InputPinUnoQ`, `input_pin_by_id("UNOQ.D8", pull)` and the
       `UnoQInputPin` enum (Decision 10), over 6.4's batched edges.
       *Verify:* tests pass on Mac and board; `python -m donkeycar.parts.pins
@@ -969,9 +986,9 @@ the board's devicetree (`arduino:zephyr` 1.0.0), not from this page.
 
 **Every header pin** passed digital output, digital input, internal pull-up
 and edge counting (20 of 20 edges). Internal pull-down passed everywhere but
-D20/D21 (F7). The 15 PWM pins produced, measured on the pin:
+D20/D21 (F7). The 13 PWM pins produced, measured on the pin:
 
-| request | measured, all 15 pins | spread |
+| request | measured, all 13 pins | spread |
 |---|---|---|
 | 50 Hz, 1500 µs | 50.0 Hz, 1499.2–1499.8 µs | ±1 µs (the `micros()` resolution) |
 | 60 Hz, 1500 µs | 60.0 Hz, 1499.2–1499.7 µs | ±1 µs |
@@ -1015,6 +1032,6 @@ So the Decision 10 enums are:
 
 - `UnoQOutputPin`, `UnoQInputPin`: all 22 — D0–D13, A0–A5, D20, D21
   (`UnoQInputPin` carries the F7 pull-down exception and the EXTI pairs)
-- `UnoQPwmPin`: the 15 — D2, D3, D5, D6, D7, D8, D9, D10, D11, D12, D13,
+- `UnoQPwmPin`: the 13 — D2, D3, D5, D6, D7, D8, D9, D10, D11, D12, D13,
   D20, D21
 

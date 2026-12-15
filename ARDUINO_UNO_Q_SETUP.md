@@ -108,7 +108,7 @@ the period from the devicetree, and the overlay pins every PWM channel at
 500 Hz. Call Zephyr's `pwm_set_dt()` from the sketch instead, which sets
 period and pulse together.
 
-**Any of the 15 PWM pins can drive a servo:** D2, D3, D5–D13, D20 (SDA) and
+**Any of the 13 PWM pins can drive a servo:** D2, D3, D5–D13, D20 (SDA) and
 D21 (SCL), each measured on the pin with `arduino/unoq_pwm_probe/` at 50 Hz
 and 60 Hz to within 1 µs of a 1500 µs pulse. The full per-pin table, with
 timers and frequency limits, is in `ARDUINO_UNO_Q_PLAN.md` §7.5. The

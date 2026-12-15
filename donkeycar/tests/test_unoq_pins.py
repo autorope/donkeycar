@@ -7,8 +7,8 @@ import pytest
 pytest.importorskip("msgpack")
 
 from donkeycar.parts.pins import (  # noqa: E402
-    OutputPinUnoQ, PinProvider, PinState, UnoQOutputPin, output_pin,
-    output_pin_by_id,
+    OutputPinUnoQ, PinProvider, PinState, PwmPinUnoQ, UnoQOutputPin,
+    UnoQPwmPin, output_pin, output_pin_by_id, pwm_pin, pwm_pin_by_id,
 )
 from donkeycar.parts.unoq_bridge import UnoQPinWriter  # noqa: E402
 
@@ -186,3 +186,148 @@ def test_start_uses_the_shared_writer_by_default(monkeypatch):
         assert fakes[0].values == {7: 0, 8: 1}
     finally:
         unoq_bridge.reset_shared_bridges()
+
+
+#
+# ----- PWM -----
+#
+PWM_13 = ["D2", "D3", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12",
+          "D13", "D20", "D21"]
+SIXTEEN_BIT = {"D5", "D7", "D11", "D12", "D13"}     # TIM1 and TIM8
+
+
+def test_the_pwm_pins_are_the_13_measured():
+    assert [m.name for m in UnoQPwmPin] == PWM_13
+
+
+@pytest.mark.parametrize("name", PWM_13)
+def test_pwm_limits_match_the_sketch(name):
+    """The sketch's pwm_limits() answered these on the board (task 6.3)."""
+    pin = UnoQPwmPin[name]
+    if name in SIXTEEN_BIT:
+        assert (pin.min_hz, pin.max_hz) == (39, 25_000)
+    else:
+        assert (pin.min_hz, pin.max_hz) == (1, 320_000)
+
+
+def test_timer_partners():
+    assert [m.name for m in UnoQPwmPin.D2.timer_partners] == ["D20", "D21"]
+    assert UnoQPwmPin.D7.timer_partners == []
+    assert UnoQPwmPin.D5.timer == "TIM1"
+
+
+def test_pwm_pin_by_id_makes_an_unoq_pin_without_bridge_traffic(no_bridge):
+    pin = pwm_pin_by_id("UNOQ.D2", 60)
+    assert isinstance(pin, PwmPinUnoQ)
+    assert (pin.pin, pin.frequency_hz) == (UnoQPwmPin.D2, 60)
+    assert pin.state() == PinState.NOT_STARTED
+    assert pwm_pin(PinProvider.UNOQ, 13, frequency_hz=50).pin is UnoQPwmPin.D13
+
+
+@pytest.mark.parametrize("pin_id", ["UNOQ.D4", "UNOQ.A0", "UNOQ.D0", "UNOQ.D22"])
+def test_a_pin_without_pwm_is_refused_with_the_valid_list(no_bridge, pin_id):
+    with pytest.raises(ValueError) as e:
+        pwm_pin_by_id(pin_id)
+    assert "Valid: D2, D3, D5" in str(e.value)
+
+
+def test_a_16_bit_pin_below_39_hz_is_refused_with_the_reason(no_bridge):
+    with pytest.raises(ValueError) as e:
+        pwm_pin_by_id("UNOQ.D5", 30)
+    msg = str(e.value)
+    assert "30 Hz" in msg and "TIM1" in msg and "39..25000" in msg and "16-bit" in msg
+    pwm_pin_by_id("UNOQ.D5", 39)                # the floor itself is fine
+
+
+def test_a_32_bit_pin_runs_slow(no_bridge):
+    assert pwm_pin_by_id("UNOQ.D3", 1).frequency_hz == 1
+
+
+@pytest.mark.parametrize("hz", [0, -60, 320_001, 60.5, True])
+def test_impossible_frequencies_are_refused(no_bridge, hz):
+    with pytest.raises(ValueError):
+        pwm_pin_by_id("UNOQ.D2", hz)
+
+
+@pytest.fixture
+def d2(writer):
+    return PwmPinUnoQ(UnoQPwmPin.D2, 60, writer)
+
+
+def test_pwm_start_sets_frequency_and_duty_in_one_call(d2, mcu):
+    d2.start(0.09)
+    assert mcu.named("pwm_set") == [(2, 60, round(0.09 * 65536))]
+    assert d2.state() == 0.09
+
+
+@pytest.mark.parametrize("duty,units", [(0, 0), (0.5, 32768), (1, 65536)])
+def test_duty_cycle_reaches_the_pin_in_65536ths(d2, mcu, duty, units):
+    d2.start()
+    d2.duty_cycle(duty)
+    assert wait_until(lambda: mcu.values.get(2) == units)
+    assert d2.state() == duty
+
+
+def test_a_servo_pulse_from_pulse_controller(writer, mcu):
+    """PulseController's 12-bit pulse 368 is ~1.5 ms at 60 Hz."""
+    from donkeycar.parts.actuator import PulseController
+    pin = PwmPinUnoQ(UnoQPwmPin.D2, 60, writer)
+    PulseController(pin).set_pulse(368)
+    expected = round(368 / 4095 * 65536)
+    assert wait_until(lambda: mcu.values.get(2) == expected)
+    assert abs(expected / 65536 / 60 * 1e6 - 1498) < 2     # microseconds
+
+
+@pytest.mark.parametrize("bad", [-0.1, 1.01])
+def test_duty_outside_0_to_1_is_refused(d2, bad):
+    with pytest.raises(ValueError):
+        d2.start(bad)
+    d2.start()
+    with pytest.raises(ValueError):
+        d2.duty_cycle(bad)
+
+
+def test_pwm_start_twice_and_write_before_start_raise(d2):
+    with pytest.raises(RuntimeError):
+        d2.duty_cycle(0.5)
+    d2.start()
+    with pytest.raises(RuntimeError):
+        d2.start()
+
+
+def test_a_busy_timer_is_a_value_error_naming_the_partners(writer, mcu):
+    real_call = mcu.call
+
+    def busy(method, *params, timeout=None):
+        if method == "pwm_set" and params[0] == 20:
+            return -16                          # the sketch: TIM2 busy
+        return real_call(method, *params, timeout=timeout)
+    mcu.call = busy
+    PwmPinUnoQ(UnoQPwmPin.D2, 60, writer).start()
+    d20 = PwmPinUnoQ(UnoQPwmPin.D20, 50, writer)
+    with pytest.raises(ValueError) as e:
+        d20.start()
+    assert "TIM2" in str(e.value) and "D2, D21" in str(e.value)
+    assert d20.state() == PinState.NOT_STARTED
+
+
+def test_a_frequency_the_sketch_refuses_is_a_value_error(writer, mcu):
+    real_call = mcu.call
+
+    def out_of_range(method, *params, timeout=None):
+        if method == "pwm_set":
+            return -34
+        return real_call(method, *params, timeout=timeout)
+    mcu.call = out_of_range
+    with pytest.raises(ValueError) as e:
+        PwmPinUnoQ(UnoQPwmPin.D2, 60, writer).start()
+    assert "ERANGE" in str(e.value)
+
+
+def test_pwm_stop(d2, mcu):
+    d2.start(0.5)
+    d2.stop()
+    assert d2.state() == PinState.NOT_STARTED
+    assert mcu.named("pwm_stop") == [(2,)]
+    assert 2 not in mcu.started
+    d2.stop()                                   # harmless

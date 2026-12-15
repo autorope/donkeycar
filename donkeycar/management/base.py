@@ -183,7 +183,7 @@ class CalibrateCar(BaseCommand):
         parser = argparse.ArgumentParser(prog='calibrate', usage='%(prog)s [options]')
         parser.add_argument(
             '--pwm-pin',
-            help="The PwmPin specifier of pin to calibrate, like 'RPI_GPIO.BOARD.33' or 'PCA9685.1:40.13'")
+            help="The PwmPin specifier of pin to calibrate, like 'RPI_GPIO.BOARD.33' or 'PCA9685.1:40.13' or 'UNOQ.D2'")
         parser.add_argument('--channel', default=None, help="The PCA9685 channel you'd like to calibrate [0-15]")
         parser.add_argument(
             '--address',
@@ -219,14 +219,14 @@ class CalibrateCar(BaseCommand):
             from donkeycar.parts import pins
 
             pwm_pin = None
+            freq = int(args.pwmFreq)
             try:
-                pwm_pin = pins.pwm_pin_by_id(args.pwm_pin)
+                pwm_pin = pins.pwm_pin_by_id(args.pwm_pin, freq)
             except ValueError as e:
                 print(e)
                 print("See pins.py for a description of pin specification strings.")
                 exit(-1)
             print(f'init pin {args.pwm_pin}')
-            freq = int(args.pwmFreq)
             print(f"Using PWM freq: {freq}")
             c = PulseController(pwm_pin)
             input_prompt = "Enter a PWM setting to test ('q' for quit) (0-1500): "

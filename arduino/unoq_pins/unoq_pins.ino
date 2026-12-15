@@ -13,7 +13,7 @@
  *
  * Pin numbers are the Arduino ones: D0..D13 = 0..13, A0..A5 = 14..19,
  * D20 (SDA) = 20, D21 (SCL) = 21.  Every one of them can be a digital input or
- * output; 15 can do PWM (D2, D3, D5..D13, D20, D21).
+ * output; 13 can do PWM (D2, D3, D5..D13, D20, D21).
  *
  * Bridge interface.  Each call returns 0 or a negative errno:
  *   -EINVAL (-22) not a header pin, or a bad mode/level/duty
