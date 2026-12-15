@@ -439,15 +439,23 @@ class PID_Pilot(object):
             pid: PIDController,
             throttle: float,
             use_constant_throttle: bool = False,
-            min_throttle: float = None) -> None:
+            min_throttle: float = None,
+            max_steering: float = None) -> None:
+        """
+        :param max_steering: if not None, the steering output is limited to
+                             +/- max_steering (0..1)
+        """
         self.pid = pid
         self.throttle = throttle
         self.use_constant_throttle = use_constant_throttle
         self.variable_speed_multiplier = 1.0
         self.min_throttle = min_throttle if min_throttle is not None else throttle
+        self.max_steering = abs(max_steering) if max_steering is not None else None
 
     def run(self, cte: float, throttles: list, closest_pt_idx: int) -> tuple:
         steer = self.pid.run(cte)
+        if self.max_steering is not None:
+            steer = max(-self.max_steering, min(self.max_steering, steer))
         if self.use_constant_throttle or throttles is None or closest_pt_idx is None:
             throttle = self.throttle
         elif throttles[closest_pt_idx] * self.variable_speed_multiplier < self.min_throttle:

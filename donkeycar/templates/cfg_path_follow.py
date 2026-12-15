@@ -639,6 +639,14 @@ GPS_NMEA_PATH = None        # File used to record gps, like "nmea.csv".
                             # This is for debugging and tuning the PID without having
                             # to keep driving the car.
 GPS_DEBUG = False  # set to True to log UTM position (beware; lots of logging!)
+GPS_PREDICTION = False      # True to predict the position between gps fixes using the speed,
+                            # heading and turn rate estimated from the last fixes (no IMU needed).
+                            # Use it when the receiver outputs positions slower than DRIVE_LOOP_HZ,
+                            # for example 1 Hz: otherwise the path follower steers on a position
+                            # that can be up to 1 second old and the car tends to overshoot the
+                            # path or drive in circles.  Ignored when USE_FUSION is True.
+                            # Note: the position is parsed from RMC sentences ($GPRMC/$GNRMC) only,
+                            # so the RMC output rate of the receiver is the gps update rate.
 
 #
 # PATH FOLLOWING
@@ -657,9 +665,17 @@ PATH_SEARCH_LENGTH = 10             # number of points to search for closest poi
                                     # when you are in the middle of the turn.
 PATH_LOOK_AHEAD = 1                 # number of points ahead of the closest point to include in cte track
 PATH_LOOK_BEHIND = 1                # number of points behind the closest point to include in cte track
+#
+# Sign of PID_P and PID_D: the pilot outputs steering = -PID_P * cte (same for D).
+# With GPS positions (UTM: x=east, y=north) the cte is negative when the car is
+# LEFT of the path, so if positive steering turns your wheels right, PID_P and
+# PID_D must be POSITIVE.  Quick check without driving: in local_angle mode,
+# carry the car 1-2 meters to the left of the path; the front wheels must turn right.
+#
 PID_P = -0.5                        # proportional mult for PID path follower
 PID_I = 0.000                       # integral mult for PID path follower
 PID_D = -0.3                        # differential mult for PID path follower
+PID_MAX_STEERING = None             # limit the path follower steering to +/- this value (0 to 1), None for no limit
 PID_THROTTLE = 0.50                 # constant throttle value during path following
 USE_CONSTANT_THROTTLE = False       # whether or not to use the constant throttle or variable throttle captured during path recording
 PID_D_DELTA = 0.25                  # amount the inc/dec function will change the D value

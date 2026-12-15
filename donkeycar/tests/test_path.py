@@ -2,7 +2,36 @@ import os
 import tempfile
 import unittest
 
-from donkeycar.parts.path import CsvPath, CsvThrottlePath, CTE, OriginOffset
+from donkeycar.parts.path import CsvPath, CsvThrottlePath, CTE, OriginOffset, PID_Pilot
+from donkeycar.parts.transform import PIDController
+
+
+class TestPidPilot(unittest.TestCase):
+
+    def test_no_steering_limit_by_default(self):
+        pilot = PID_Pilot(PIDController(p=1.0), throttle=0.5)
+        steer, throttle = pilot.run(2.0, None, None)
+        self.assertAlmostEqual(-2.0, steer)
+        self.assertAlmostEqual(0.5, throttle)
+
+    def test_max_steering_limits_both_sides(self):
+        pilot = PID_Pilot(PIDController(p=1.0), throttle=0.5, max_steering=0.4)
+        steer, _ = pilot.run(2.0, None, None)
+        self.assertAlmostEqual(-0.4, steer)
+        steer, _ = pilot.run(-2.0, None, None)
+        self.assertAlmostEqual(0.4, steer)
+        steer, _ = pilot.run(0.1, None, None)
+        self.assertAlmostEqual(-0.1, steer)
+
+    def test_cte_sign_for_gps_coordinates(self):
+        """With x=east, y=north (UTM) a car LEFT of the path gets a negative
+        cte, so the pilot steers right (positive) only if PID_P is positive."""
+        path = [(0.0, float(y)) for y in range(10)]  # path going north
+        cte = CTE(look_ahead=1, look_behind=1, num_pts=None)
+        err, _ = cte.run(path, -1.0, 5.0)  # 1 m west = left of the path
+        self.assertLess(err, 0)
+        steer, _ = PID_Pilot(PIDController(p=0.2), throttle=0.5).run(err, None, None)
+        self.assertGreater(steer, 0)
 
 
 class TestCsvPath(unittest.TestCase):
