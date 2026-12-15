@@ -3,9 +3,8 @@ Tests for UnoQPinWriter, the thread that sends pin writes to the UNO Q's MCU
 (ARDUINO_UNO_Q_PLAN.md, Decisions 5 and 6).  A fake MCU stands in for the
 bridge and the unoq_pins sketch, so no board is needed.
 """
-import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import List
 
 import pytest
 
@@ -15,76 +14,7 @@ from donkeycar.parts.unoq_bridge import (  # noqa: E402
     UnoQBridgeError, UnoQPinError, UnoQPinWriter, errno_name,
 )
 
-EPERM, EINVAL = -1, -22
-
-
-class FakeMCU:
-    """
-    Answers the calls the writer makes the way the unoq_pins sketch does,
-    and records them.  `delay` makes every call slow; `fail` makes the next
-    calls raise, as a timeout or a closed bridge would.
-    """
-
-    def __init__(self) -> None:
-        self.boot = 1
-        self.trips = 0
-        self.delay = 0.0
-        self.fail: Optional[str] = None
-        self.started: Dict[int, str] = {}       # pin -> setup method
-        self.values: Dict[int, int] = {}
-        self.refuse: Dict[int, int] = {}        # pin -> errno for its writes
-        self.calls: List[Tuple[str, Tuple[Any, ...]]] = []
-        self.lock = threading.Lock()
-
-    def call(self, method: str, *params: Any, timeout: Optional[float] = None) -> Any:
-        if self.delay:
-            time.sleep(self.delay)
-        with self.lock:
-            self.calls.append((method, params))
-            if self.fail:
-                raise UnoQBridgeError(self.fail)
-            if method == "keep_alive":
-                return [self.boot, self.trips]
-            if method in ("pin_mode", "pwm_set"):
-                pin = params[0]
-                self.started[pin] = method
-                self.values[pin] = params[1] if method == "pin_mode" else params[2]
-                return 0
-            if method == "pwm_stop":
-                self.started.pop(params[0], None)
-                return 0
-            if method == "pin_write_many":
-                flat = params[0]
-                assert flat, "the bridge cannot send an empty list (F10)"
-                reply = [self.boot, self.trips]
-                for pin, value in zip(flat[::2], flat[1::2]):
-                    code = self.refuse.get(pin, 0 if pin in self.started else EPERM)
-                    if code:
-                        reply += [pin, code]
-                    else:
-                        self.values[pin] = value
-                return reply
-            raise UnoQBridgeError(f"method not found: {method}")
-
-    def reset(self) -> None:
-        """An MCU restart: every pin forgotten, boot count up."""
-        with self.lock:
-            self.boot += 1
-            self.started.clear()
-            self.values.clear()
-
-    def named(self, method: str) -> List[Tuple[Any, ...]]:
-        with self.lock:
-            return [p for m, p in self.calls if m == method]
-
-
-def wait_until(check: Callable[[], bool], timeout: float = 2.0) -> bool:
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if check():
-            return True
-        time.sleep(0.005)
-    return check()
+from .unoq_fake import EINVAL, EPERM, FakeMCU, wait_until  # noqa: E402
 
 
 @pytest.fixture

@@ -1,8 +1,8 @@
 # Plan: run donkeycar on the Arduino Uno Q
 
-**IN PROGRESS — 18 / 29 tasks.**
+**IN PROGRESS — 19 / 29 tasks.**
 
-Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓░░░░░
+Phase 0 ▓▓▓ · Phase 2 ▓▓▓ · Phase 3 ░░░ · Phase 4 ░░ · Phase 5 ▓▓▓▓▓▓▓░ · Phase 6 ▓▓▓▓▓▓░░░░
 
 > Convention: tick a box in §4 in the same commit that does the work, so the
 > checklist and the git history never disagree. Update the counter above too.
@@ -803,6 +803,13 @@ analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
   which discovers a reset is refused by pins the MCU has forgotten
   (`EPERM`); those refusals are now ignored, since the writer sets the pins
   up again and resends.
+- **F16. An output pin cannot be toggled much faster than the bridge.**
+  `OutputPinUnoQ.output()` is a level, delivered latest-wins (Decision 5),
+  so if a pin goes HIGH and back to LOW within one round trip (~8 ms) the
+  MCU never sees the pulse. Measured with the pins CLI through a D7→D8
+  jumper: toggling at 5 Hz gave all 30 edges, at 60 Hz (8.3 ms half
+  periods) 348 of 360. Levels such as an H-bridge's direction pins are
+  unaffected; a waveform belongs on a PWM pin.
 - **F14. Ed's servos hold position on signal loss.** After `kill -9` of the
   host, the sketch stopped the pulses within 0.5 s (verified with D7's
   pulses read on D8 through a jumper: high in 24 of 300 samples while
@@ -907,12 +914,23 @@ another on D5 (or the car's ESC), and one jumper wire.
       themselves, as Ed watched; 0 write errors after the Decision 6
       amendment (F15), and the final values on the MCU matched the last
       written. 84 tests pass on the Mac and the board; mypy clean.)
-- [ ] **6.6** Add `PinProvider.UNOQ` and `OutputPinUnoQ` to `pins.py`, with
+- [x] **6.6** Add `PinProvider.UNOQ` and `OutputPinUnoQ` to `pins.py`, with
       `output_pin_by_id("UNOQ.D7")`, the `UnoQOutputPin` enum (Decision 10),
       writes through the 6.5 writer, and tests against a fake bridge (including:
       a name not in the enum is refused with no bridge call).
       *Verify:* tests pass on Mac and board; `python -m donkeycar.parts.pins
       --out-pin UNOQ.D7` toggles D7 (LED or meter).
+      (Done 2026-12-15. `PinProvider.UNOQ`, the `UnoQOutputPin` StrEnum (all
+      22 header pins, with `.number`, `.of(id)` and `.of_number(n)`) and
+      `OutputPinUnoQ` in `pins.py`; `output_pin_by_id` and `output_pin`
+      accept UNOQ. `start()` sets mode and level in one `pin_mode` call
+      (no glitch), `stop()` returns the pin to an input. 29 tests in
+      `test_unoq_pins.py`, against a fake MCU now shared with the writer
+      tests (`tests/unoq_fake.py`); 113 pass on the Mac and the board. On
+      the board, `--out-pin UNOQ.D7 --hertz 5 --time 3` toggled D7 15 times
+      and D8, through the jumper, counted all 30 edges; at 60 Hz, 348 of
+      360 (F16). mypy reports nothing new in `pins.py` (22 older errors
+      elsewhere in it).)
 - [ ] **6.7** Add `PwmPinUnoQ`, `pwm_pin_by_id("UNOQ.D2", hz)` and the
       `UnoQPwmPin` enum with its per-pin `min_hz` (Decision 10); writes go
       through the 6.5 writer, and `start()` surfaces Decision 9's refusal as

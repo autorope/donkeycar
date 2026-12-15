@@ -24,10 +24,17 @@ Use Rpi.GPIO library, GPIO.BCM broadcom pin numbering scheme, gpio pin number 33
 Use PCA9685 on bus 0 at address 0x40, channel 7
  pin = pwm_pin_by_id("PCA9685.0:40.7")
 
+Use the Arduino UNO Q's header pin D7, by its silkscreen name
+ pin = output_pin_by_id("UNOQ.D7")   # or output_pin_by_id(UnoQOutputPin.D7)
+
 """
 from abc import ABC, abstractmethod
-from typing import Any, Callable
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Callable, Optional, Self
 import logging
+
+if TYPE_CHECKING:
+    from donkeycar.parts.unoq_bridge import UnoQPinWriter
 
 
 logger = logging.getLogger(__name__)
@@ -55,6 +62,7 @@ class PinProvider:
     RPI_GPIO = "RPI_GPIO"
     PCA9685 = "PCA9685"
     PIGPIO = "PIGPIO"
+    UNOQ = "UNOQ"
 
 
 class PinScheme:
@@ -216,6 +224,9 @@ class PwmPin(ABC):
 # Use PCA9685 on bus 0 at address 0x40, channel 7
 # "PCA9685.0:40.7"
 #
+# Use the Arduino UNO Q's header pin D7 (the UnoQ* enums list the valid ids)
+# "UNOQ.D7"
+#
 def output_pin_by_id(pin_id: str, frequency_hz: int = 60) -> OutputPin:
     """
     Select a ttl output pin given a pin id.
@@ -245,6 +256,9 @@ def output_pin_by_id(pin_id: str, frequency_hz: int = 60) -> OutputPin:
             raise ValueError("Pin scheme must be BCM for PIGPIO")
         pin_number = int(parts[2])
         return output_pin(pin_provider, pin_number, pin_scheme=PinScheme.BCM)
+
+    if parts[0] == PinProvider.UNOQ:
+        return OutputPinUnoQ(UnoQOutputPin.of(pin_id))
 
     raise ValueError(f"Unknown pin provider {parts[0]}")
 
@@ -358,6 +372,8 @@ def output_pin(
         if pin_scheme != PinScheme.BCM:
             raise ValueError("Pin scheme must be PinScheme.BCM for PIGPIO")
         return OutputPinPigpio(pin_number)
+    if pin_provider == PinProvider.UNOQ:
+        return OutputPinUnoQ(UnoQOutputPin.of_number(pin_number))
     raise RuntimeError(f"UnknownPinProvider ({pin_provider})")
 
 
@@ -979,6 +995,149 @@ class PwmPinPigpio(PwmPin):
             self._state = duty
 
 
+#
+# ----- Arduino UNO Q implementations -----
+#
+# The UNO Q's header pins belong to its STM32U585 MCU, not to Linux, so these
+# pins ask the arduino/unoq_pins sketch to drive them, over the arduino-router
+# bridge (parts/unoq_bridge.py).  Writes never wait for the MCU: they are
+# recorded and sent by the bridge's pin writer thread.  See
+# ARDUINO_UNO_Q_PLAN.md, §7, for the measurements behind the pin lists.
+#
+# Arduino pin numbers, as the sketch uses them: D0..D13 = 0..13,
+# A0..A5 = 14..19, D20 (SDA) = 20, D21 (SCL) = 21.
+#
+_UNOQ_NUMBERS = {**{f"D{n}": n for n in range(14)},
+                 **{f"A{n}": 14 + n for n in range(6)},
+                 "D20": 20, "D21": 21}
+
+# The sketch's pin_mode values for an output pin
+_UNOQ_OUTPUT_LOW = 1
+_UNOQ_OUTPUT_HIGH = 4
+_UNOQ_INPUT = 0
+
+
+class _UnoQPin(StrEnum):
+    """Shared lookups for the UNO Q pin enums; members are pin-id strings."""
+
+    @property
+    def number(self) -> int:
+        """Arduino pin number, as the sketch uses it."""
+        return _UNOQ_NUMBERS[self.name]
+
+    @classmethod
+    def of(cls, pin_id: str) -> Self:
+        """
+        :param pin_id: e.g. "UNOQ.D7"
+        :except: ValueError naming the pins that are valid here
+        """
+        try:
+            return cls(pin_id)
+        except ValueError:
+            valid = ", ".join(m.name for m in cls)
+            raise ValueError(f"{pin_id!r} is not a {cls.__doc__} "
+                             f"Valid: {valid}.") from None
+
+    @classmethod
+    def of_number(cls, pin_number: int) -> Self:
+        for member in cls:
+            if member.number == pin_number:
+                return member
+        raise ValueError(f"Arduino pin {pin_number} is not a {cls.__doc__}")
+
+
+class UnoQOutputPin(_UnoQPin):
+    """UNO Q header pin that can be a digital output."""
+    D0 = "UNOQ.D0"
+    D1 = "UNOQ.D1"
+    D2 = "UNOQ.D2"
+    D3 = "UNOQ.D3"
+    D4 = "UNOQ.D4"
+    D5 = "UNOQ.D5"
+    D6 = "UNOQ.D6"
+    D7 = "UNOQ.D7"
+    D8 = "UNOQ.D8"
+    D9 = "UNOQ.D9"
+    D10 = "UNOQ.D10"
+    D11 = "UNOQ.D11"
+    D12 = "UNOQ.D12"
+    D13 = "UNOQ.D13"
+    A0 = "UNOQ.A0"
+    A1 = "UNOQ.A1"
+    A2 = "UNOQ.A2"
+    A3 = "UNOQ.A3"
+    A4 = "UNOQ.A4"
+    A5 = "UNOQ.A5"
+    D20 = "UNOQ.D20"
+    D21 = "UNOQ.D21"
+
+
+class OutputPinUnoQ(OutputPin):
+    """
+    Output pin ttl HIGH/LOW on an Arduino UNO Q header pin.
+    output() returns at once; the bridge's writer thread sends the level, so
+    it reaches the pin within one or two bridge round trips (~8-16 ms).
+    """
+    def __init__(self, pin: UnoQOutputPin,
+                 writer: Optional["UnoQPinWriter"] = None) -> None:
+        """
+        :param pin: which header pin
+        :param writer: the pin writer to use; default is the process-wide one
+                       for the default router address, opened at start()
+        """
+        super().__init__()
+        self.pin = pin
+        self.pin_number = pin.number
+        self._writer = writer
+        self._state = PinState.NOT_STARTED
+
+    def start(self, state: int = PinState.LOW) -> None:
+        """
+        :except: RuntimeError if already started; UnoQBridgeError if the
+                 router or the unoq_pins sketch does not answer
+        """
+        if self.state() != PinState.NOT_STARTED:
+            raise RuntimeError(f"Attempt to start OutputPin {self.pin.value!r} that is already started.")
+        if state not in (PinState.LOW, PinState.HIGH):
+            raise ValueError(f"OutputPin {self.pin.value!r} state must be PinState.LOW or PinState.HIGH, not {state!r}")
+        if self._writer is None:
+            from donkeycar.parts.unoq_bridge import shared_pin_writer
+            self._writer = shared_pin_writer()
+        mode = _UNOQ_OUTPUT_HIGH if state == PinState.HIGH else _UNOQ_OUTPUT_LOW
+        self._writer.start_pin(self.pin_number, [("pin_mode", (self.pin_number, mode))], state)
+        self._state = state
+        logger.info(f"OutputPin {self.pin.value!r} started.")
+
+    def stop(self) -> None:
+        """Return the pin to an input, so it no longer drives anything."""
+        if self.state() == PinState.NOT_STARTED:
+            return
+        self._state = PinState.NOT_STARTED
+        assert self._writer is not None
+        try:
+            self._writer.stop_pin(self.pin_number, [("pin_mode", (self.pin_number, _UNOQ_INPUT))])
+        except Exception as e:
+            logger.warning(f"OutputPin {self.pin.value!r}: could not release the pin: {e}")
+        logger.info(f"OutputPin {self.pin.value!r} stopped.")
+
+    def state(self) -> int:
+        return self._state
+
+    def output(self, state: int) -> None:
+        """
+        :except: RuntimeError if not started; ValueError for a state that is
+                 not LOW or HIGH; UnoQPinError if the MCU refused an earlier
+                 write to this pin
+        """
+        if self.state() == PinState.NOT_STARTED:
+            raise RuntimeError(f"Attempt to use OutputPin {self.pin.value!r} that is not started")
+        if state not in (PinState.LOW, PinState.HIGH):
+            raise ValueError(f"OutputPin {self.pin.value!r} state must be PinState.LOW or PinState.HIGH, not {state!r}")
+        assert self._writer is not None
+        self._writer.write(self.pin_number, state)
+        self._state = state
+
+
 if __name__ == '__main__':
     import argparse
     import sys
@@ -997,6 +1156,9 @@ if __name__ == '__main__':
     # output on Rpi board pin 33, input on Rpi board pin 35 using interrupt handler
     # python pins.py --out-pin=RPI_GPIO.BOARD.33 --duty=0.5 --in-pin=RPI_GPIO.BOARD.35 -int=rising --time=10
     #
+    # toggle Arduino UNO Q header pin D7 five times a second for 3 seconds
+    # python -m donkeycar.parts.pins --out-pin=UNOQ.D7 --hertz=5 --time=3
+    #
     #
     # parse arguments
     parser = argparse.ArgumentParser()
@@ -1008,7 +1170,7 @@ if __name__ == '__main__':
                         help="duty cycle in range 0 to 1.  Default is 0.5")
 
     parser.add_argument("-o", "--out-pin", type=str, default=None,
-                        help="ttl output pin id, like 'PCA9685:1:60.13' or 'RPI_GPIO.BOARD.35' or 'RPI_GPIO.BCM.13'")
+                        help="ttl output pin id, like 'PCA9685:1:60.13' or 'RPI_GPIO.BOARD.35' or 'RPI_GPIO.BCM.13' or 'UNOQ.D7'")
 
     parser.add_argument("-i", "--in-pin", type=str, default=None,
                         help="ttl input pin id, like 'RPI_GPIO.BOARD.35' or 'RPI_GPIO.BCM.19'")
