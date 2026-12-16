@@ -189,6 +189,12 @@ The sketch protects against three failures:
 | The sketch itself hangs | A hardware watchdog resets the MCU in about 500 ms, and every pin goes idle. |
 | The MCU resets while driving | donkeycar notices, sets the pins up again and resends the **current** steering and throttle. |
 
+With `CONTROLLER_TYPE = "UNOQ"`, losing the RC transmitter's signal is handled
+by donkeycar instead: it sends stopped throttle and keeps the last steering
+angle. Some receivers keep sending pulses after losing the transmitter, which
+looks like a good signal, so check yours with the wheels off the ground. While
+the autopilot controls the throttle, losing the signal does not stop the car.
+
 What the car does when the pulses stop depends on the servo and the ESC:
 
 - **Steering** may go limp or hold its last angle. The two servos tested held.

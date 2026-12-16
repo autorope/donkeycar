@@ -6,6 +6,7 @@ back, so these run anywhere.
 """
 import queue
 import threading
+import time
 import types
 
 import pytest
@@ -363,16 +364,42 @@ def test_controller_maps_rc_throttle(controller_pair, throttle_us, expected):
     assert c.throttle == pytest.approx(expected, abs=0.01)
 
 
-def test_controller_ignores_absent_channels(controller_pair):
+@pytest.mark.parametrize("throttle_us", [2000, 1000])
+def test_controller_stops_the_throttle_when_the_signal_is_lost(controller_pair, caplog, throttle_us):
     """
     A channel with no signal reads 0.  Mapping that as a pulse would come out
-    as full reverse, which would be a car that drives off on its own.
+    as full reverse, and holding the last throttle would be a car that drives
+    off on its own.
     """
     c, _ = controller_pair
-    c._on_rc_input(1700, 1700, 1000)
-    angle, throttle = c.angle, c.throttle
-    c._on_rc_input(0, 0, 0)
-    assert (c.angle, c.throttle) == (angle, throttle)
+    c._on_rc_input(1700, throttle_us, 1000)
+    angle = c.angle
+    for _ in range(3):
+        c._on_rc_input(0, 0, 0)
+    assert c.run_threaded()[:2] == (angle, 0.0)
+    assert caplog.text.count("RC signal lost") == 1
+    c._on_rc_input(1700, throttle_us, 1000)
+    assert abs(c.run_threaded()[1]) == pytest.approx(1.0, abs=0.01)
+
+
+def test_controller_losing_only_steering_keeps_the_throttle(controller_pair):
+    c, _ = controller_pair
+    c._on_rc_input(1700, 1750, 1000)
+    angle = c.angle
+    c._on_rc_input(0, 1750, 1000)
+    assert c.run_threaded()[:2] == (angle, pytest.approx(0.5, abs=0.01))
+
+
+def test_controller_stops_the_throttle_when_values_stop_arriving(controller_pair, caplog):
+    c, _ = controller_pair
+    c.SIGNAL_TIMEOUT_S = 0.05
+    c._on_rc_input(1700, 2000, 1000)
+    time.sleep(0.1)
+    for _ in range(3):
+        assert c.run_threaded()[1] == 0.0
+    assert caplog.text.count("RC signal lost") == 1
+    c._on_rc_input(1700, 2000, 1000)
+    assert c.run_threaded()[1] == pytest.approx(1.0, abs=0.01)
 
 
 def test_controller_applies_a_throttle_deadzone(controller_pair):

@@ -97,7 +97,14 @@ class UnoQRcHatController:
 
     The capture is registered with the pin writer like any other pin's set
     up, so if the MCU restarts the writer turns it on again.
+
+    Losing the signal stops the throttle: either the throttle channel reads 0,
+    or no values arrive for SIGNAL_TIMEOUT_S.  Nothing else would, because the
+    car program is still running and so keeps the MCU's own failsafe quiet.
+    Steering keeps its last angle.
     """
+
+    SIGNAL_TIMEOUT_S = 0.5     # values normally arrive every 25 ms
 
     def __init__(self, cfg, bridge: Optional[UnoQBridge] = None,
                  debug: bool = False,
@@ -135,7 +142,8 @@ class UnoQRcHatController:
         self.mode = "user"
         self.recording = False
         self.recording_latch: Optional[bool] = None
-        self.last_rc_time = 0.0
+        self.last_rc_time = time.monotonic()
+        self._has_signal = False
         self.on = True
 
         if not self.poll:
@@ -158,7 +166,8 @@ class UnoQRcHatController:
         """
         Called on the bridge reader thread for every pushed RC frame.
         A channel with no signal reads 0, which must not be mapped as if it
-        were a real pulse -- that would look like full reverse.
+        were a real pulse -- that would look like full reverse.  Steering then
+        keeps its angle, but throttle stops.
         """
         try:
             if steering_us:
@@ -179,13 +188,25 @@ class UnoQRcHatController:
                         pwm, self.MAX_REVERSE, self.STOPPED_PWM, -1.0, 0)
                 if abs(self.throttle) < self.DEAD_ZONE:
                     self.throttle = 0.0
-            self.last_rc_time = time.time()
+            else:
+                self.throttle = 0.0
+            self.last_rc_time = time.monotonic()
+            self._note_signal(bool(throttle_us))
             if self.SHOW_STEERING_VALUE:
                 logger.info(f"UNOQ: steering={steering_us}")
             if self.debug:
                 logger.info(f"angle={self.angle:.2f} throttle={self.throttle:.2f}")
         except Exception as e:
             logger.error(f"Bad rc_input frame ({steering_us}, {throttle_us}): {e}")
+
+    def _note_signal(self, has_signal: bool) -> None:
+        """Log when the throttle channel's signal goes or comes back."""
+        if has_signal != self._has_signal:
+            self._has_signal = has_signal
+            if has_signal:
+                logger.info("RC signal received")
+            else:
+                logger.warning("RC signal lost; throttle stopped")
 
     def read_rc(self) -> None:
         """Polling fallback for when pushed notifications are not in use."""
@@ -217,6 +238,9 @@ class UnoQRcHatController:
             self.mode = mode
         if recording is not None and recording != self.recording:
             self.recording = recording
+        if time.monotonic() - self.last_rc_time > self.SIGNAL_TIMEOUT_S:
+            self.throttle = 0.0
+            self._note_signal(False)
         return self.angle, self.throttle, self.mode, self.recording
 
     def shutdown(self) -> None:
