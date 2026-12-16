@@ -13,6 +13,7 @@ on a real board; see `ARDUINO_UNO_Q_PLAN.md` for the work still outstanding.
 | Servo output | **Yes** — `DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE"` on `UNOQ` pins, driven by the board's own MCU. No PCA9685 needed. |
 | ESC output | The throttle signal is the same kind of pulse, measured correct, but **no ESC has been connected yet**. See "If the host goes silent" before you drive one. |
 | Other drive trains on header pins | **Yes** — any that take pin ids. `DC_TWO_WHEEL_L298N` held 30 Hz on six `UNOQ` pins (pin signals checked; no motors attached). |
+| Wheel encoders on header pins | **Yes** — one or two single-channel encoders, up to 20,000 ticks per second each. Tested with generated pulses; **no real encoder has been connected yet**. See "Wheel encoders". |
 | `donkey calibrate` | **Yes** — `--pwm-pin UNOQ.D2`. |
 | Driving from a browser | **Yes** — recording with a USB camera at 19.7 Hz (20 Hz target) and 29.4 Hz (30 Hz target). |
 | Driving from an RC transmitter | `CONTROLLER_TYPE = "UNOQ"` reads simulated receiver pulses to within 3 µs, but is **untested with a real receiver**. |
@@ -237,6 +238,62 @@ convincingly like a broken PWM setup but is not. That servo wants roughly
 real car the steering servo is deliberately driven over a *narrower* range so
 the linkage never pushes the wheels past their lock, which is what
 `STEERING_LEFT_PWM` / `STEERING_RIGHT_PWM` and `donkey calibrate` are for.
+
+### Wheel encoders
+
+One or two single-channel optical or Hall encoders can be read on any header
+pins, with the `unoq_pins` sketch on the MCU. The MCU counts the pulses and
+sends the counts to Linux every 10 ms.
+
+Wiring:
+
+- Power the encoder from the board's **3.3 V** pin if it allows it, so that its
+  output is 3.3 V too. The header is 3.3 V logic.
+- Encoder ground to a header GND, and its signal to any free header pin.
+- With two encoders, do not use both pins of a pair that shares an interrupt
+  line (listed above). D8 and D10 are a good choice.
+
+In `myconfig.py`:
+
+```python
+HAVE_ODOM = True
+ENCODER_TYPE = "GPIO"
+ODOM_PIN = "UNOQ.D8"            # the left wheel, if there are two
+ENCODER_PPR = 20                # pulses per wheel turn, e.g. slots in the disc
+ENCODER_PULL = "NONE"           # "UP" for an open-collector or open-drain output
+WHEEL_RADIUS = 0.0315           # metres; measure your own
+
+# Only for a second encoder, on a differential drive:
+# HAVE_ODOM_2 = True
+# ODOM_PIN_2 = "UNOQ.D10"       # the right wheel
+# AXLE_LENGTH = 0.15            # metres between the two wheels; measure
+```
+
+Move any recordings made without odometry out of `data/` first: one tub cannot
+hold both kinds.
+
+To check the wiring, run this in the donkeycar directory and turn the wheel
+once by hand within its 10 seconds. The first number on the last line should
+be close to 1 (it is in turns, with `-ppr` set to your pulses per turn):
+
+```bash
+python -m donkeycar.parts.tachometer -p UNOQ.D8 -ppr 20 -r 10 -n 100
+```
+
+That command uses no pull resistor. An encoder that needs
+`ENCODER_PULL = "UP"` will not count in it.
+
+What to expect, measured with one and two encoders while a 30 Hz loop also
+drove a steering and a throttle pin:
+
+- **Distance is exact.** No tick was lost at any rate from 100 to 20,000 per
+  second, on both encoders at once, nor after the MCU had reset. (Pulses that
+  arrive *during* a reset, about half a second, are lost.)
+- **Speed is noisy.** `enc/speed` typically varies by 20-30% around the true
+  speed, and single readings can be zero or double it, because the counts
+  arrive in 10 ms batches. `ODOM_SMOOTHING` does not affect it.
+- **Direction is guessed** from the throttle (`TACHOMETER_MODE`).
+- **Signals are not debounced.** A mechanical encoder will over-count.
 
 ## Diagnostic sketches
 

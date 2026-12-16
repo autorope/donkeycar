@@ -494,13 +494,23 @@ direction pays it.
         `RPI_GPIO.BOARD.29`. Also on the board, with `complete`'s config and a
         30 Hz loop: 60 pulses from D7 gave 0.5938 m, as calculated, with each
         pull, and D8 stopped watching at shutdown, freeing its partner A0.)
-  - [ ] **5.8.3** Measure one and two single-channel encoders on the board, with
+  - [x] **5.8.3** Measure one and two single-channel encoders on the board, with
         the D7 to D8 jumper as a stand-in: D7 makes pulses at a known rate.
         A second encoder needs a second jumper. Find the highest rate counted
         without loss while a 30 Hz drive loop runs, and how much the 10 ms
         batches disturb the speed. Add an encoder section to the setup guide.
         *Verify:* ticks counted equal pulses sent, at every rate the guide
         claims; repeated after an MCU reset.
+        (Done 2026-12-15, D7 to D8 and D9 to D10. A temporary copy of the
+        sketch had the timers make the pulses and took the exact number sent
+        from the cycle counter. 30 Hz loop with servo and ESC pulses on D2/D5:
+        none lost at 100, 300, 1000, 3000, 10000 or 20000 per second for 8 s,
+        one or two encoders; none in 440,670 each at 20000 for 22 s; none after
+        a watchdog reset (1000 and 20000). 40000 on both: none lost, loop
+        28.6 Hz. 80000 on both: 93 of 812,747 lost, all in the MCU. The loop
+        held 29.3-29.8 Hz up to 20000.
+        Speed: the 10 ms batches beat with the 10 ms poll, so `enc/speed` has
+        a standard deviation of 17-34% of the true speed.)
   - [ ] **5.8.4** Debounced counting for mechanical encoders (Ed, 2026-12-15:
         offer it as an option). See the design below.
         *Verify:* on the board, D7 sends pulses with bursts of bounce added to
@@ -513,6 +523,14 @@ direction pays it.
         *Verify:* `INTERRUPT`: with the data pin held high the count rises by the
         pulses sent, and held low it falls by the same. `DEBOUNCED`: a
         generated two-pin sequence with bounce counts exactly, both ways.
+  - [ ] **5.8.6** (Proposed; needs Ed's go-ahead.) Make `enc/speed` honour
+        `ODOM_SMOOTHING`. Both pose parts discard the odometer's smoothed
+        velocity and work it out again from the last two distances, so the
+        setting does nothing, on any board. Measured at 300 ticks per second,
+        the odometer's own velocity varied by 26% with a smoothing of 1, 7.9%
+        with 5, 4.9% with 10 and 2.3% with 20.
+        *Verify:* unit tests for both pose parts, and on the board
+        `enc/speed` varies by under 10% with a smoothing of 5.
 
   **Design for 5.8.4 (approved by Ed, 2026-12-15).**
   - A setting, `ENCODER_MODE = "INTERRUPT"` (default) or `"DEBOUNCED"`. Named
