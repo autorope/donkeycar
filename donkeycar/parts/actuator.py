@@ -279,6 +279,11 @@ class PWMSteering:
             raise ValueError("left_pulse must be a number")
         if not utils.is_number_type(right_pulse):
             raise ValueError("right_pulse must be a number")
+        if left_pulse == right_pulse:
+            raise ValueError(
+                "left_pulse and right_pulse must not be equal; "
+                "check your steering calibration"
+            )
 
         self.controller = controller
         self.left_pulse = left_pulse
