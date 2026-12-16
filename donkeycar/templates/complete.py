@@ -510,7 +510,8 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
     if cfg.USE_SSD1306_128_32:
         from donkeycar.parts.oled import OLEDPart
         auto_record_on_throttle = cfg.USE_JOYSTICK_AS_DEFAULT and cfg.AUTO_RECORD_ON_THROTTLE
-        oled_part = OLEDPart(cfg.SSD1306_128_32_I2C_ROTATION, cfg.SSD1306_RESOLUTION, auto_record_on_throttle)
+        oled_part = OLEDPart(cfg.SSD1306_128_32_I2C_ROTATION, cfg.SSD1306_RESOLUTION, auto_record_on_throttle,
+                             i2c=configured_i2c(cfg))
         V.add(oled_part, inputs=['recording', 'tub/num_records', 'user/mode'], outputs=[], threaded=True)
 
     #
@@ -1145,17 +1146,41 @@ def add_odometry(V, cfg, threaded=True):
 
 
 #
+# I2C bus for the display and IMU
+#
+def configured_i2c(cfg):
+    """
+    :return: the Arduino UNO Q's I2C bus that UNOQ_I2C_BUS picks, or None to
+             use the board's own, as on every other board
+    """
+    bus = getattr(cfg, 'UNOQ_I2C_BUS', None)
+    if bus is None:
+        return None
+    from donkeycar.parts.unoq import DEFAULT_ADDRESS, shared_i2c
+    return shared_i2c(bus, getattr(cfg, 'UNOQ_BRIDGE_ADDRESS', DEFAULT_ADDRESS))
+
+
+#
 # IMU setup
 #
 def add_imu(V, cfg):
     imu = None
     if cfg.HAVE_IMU:
+        on_unoq = getattr(cfg, 'UNOQ_I2C_BUS', None) is not None
         if cfg.IMU_SENSOR.lower() == "bno08x":
             from donkeycar.parts.imu import Bno08xIMU
-            imu = Bno08xIMU(addr=cfg.IMU_ADDRESS)
+            if on_unoq:
+                # Its I2C is too slow for the usual 20 readings a second.
+                imu = Bno08xIMU(addr=cfg.IMU_ADDRESS, i2c=configured_i2c(cfg),
+                                report_interval_us=100_000)
+            else:
+                imu = Bno08xIMU(addr=cfg.IMU_ADDRESS)
             V.add(imu,
                 outputs=['imu/accel', 'imu/gyro', 'imu/quat'], 
                 threaded=True)
+        elif on_unoq:
+            raise ValueError(f"IMU_SENSOR = {cfg.IMU_SENSOR!r} does not work on UNOQ_I2C_BUS; "
+                             "only 'bno08x' does")
         else:
             from donkeycar.parts.imu import IMU
             imu = IMU(sensor=cfg.IMU_SENSOR, addr=cfg.IMU_ADDRESS,

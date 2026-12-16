@@ -61,6 +61,11 @@ USE_SSD1306_128_32 = False    # Enable the SSD_1306 OLED Display
 SSD1306_128_32_I2C_ROTATION = 0 # 0 = text is right-side up, 1 = rotated 90 degrees clockwise, 2 = 180 degrees (flipped), 3 = 270 degrees
 SSD1306_RESOLUTION = 1 # 1 = 128x32; 2 = 128x64
 
+# On an Arduino UNO Q, the I2C bus that the OLED display and a bno08x IMU are
+# on: 0 for the pins D20 (SDA) and D21 (SCL), 2 for A4 (SDA) and A5 (SCL).
+# None on every other board. See "I2C devices" in ARDUINO_UNO_Q_SETUP.md.
+UNOQ_I2C_BUS = None
+
 
 #
 # MEASURED ROBOT PROPERTIES

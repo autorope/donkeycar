@@ -18,7 +18,8 @@ on a real board; see `ARDUINO_UNO_Q_PLAN.md` for the work still outstanding.
 | Driving from a browser | **Yes** — recording with a USB camera at 19.7 Hz (20 Hz target) and 29.4 Hz (30 Hz target). |
 | Driving from an RC transmitter | `CONTROLLER_TYPE = "UNOQ"` reads simulated receiver pulses to within 3 µs, but is **untested with a real receiver**. |
 | `RPI_GPIO` / `PIGPIO` pin providers | **No** — both are Raspberry Pi only. |
-| `parts/imu.py`, `parts/lidar.py`, `parts/oled.py` | **No** — see "Blinka" below. |
+| SSD1306 display, BNO08x IMU | Set `UNOQ_I2C_BUS`. Adafruit's drivers work with simulated devices over the real I2C link, but **no real display or IMU has been connected yet**. See "I2C devices". |
+| MPU6050 and MPU9250 IMUs | **No** — their Linux packages cannot reach the header's I2C pins. |
 | `donkey ui` | Not installed by the `unoq` extra; see "Optional: kivy". |
 
 A full `manage.py drive` loop has been run on the board with
@@ -124,11 +125,9 @@ i2c_scan -> Wire:none|Wire1:none|Wire2:0x40,0x70
 
 (`0x40` is the chip, `0x70` its all-call address. `Wire2` is `i2c3`.)
 
-Reaching it therefore means going through the MCU: a sketch that exposes I2C
-over the router bridge, and a Linux-side bus object that calls it. That work
-is Phase 5 of `ARDUINO_UNO_Q_PLAN.md` and is not finished yet. A round trip
-through the bridge to the MCU measures ~5.8 ms median, so two per frame fits
-inside a 20 Hz loop.
+That scan had the chip on A4/A5. On the pins marked SDA and SCL (D20/D21) it
+shows up on `Wire` instead. So Linux reaches an I2C device through the MCU: see
+"I2C devices" below.
 
 ## Header pins: the `UNOQ` pin provider
 
@@ -340,6 +339,73 @@ drove a steering and a throttle pin:
   encoder is quadrature.
 - **Bounces are counted.** A mechanical encoder will over-count; use
   `DEBOUNCED` for one.
+
+### I2C devices
+
+An I2C display or sensor on the header is reached through the MCU, by the
+`unoq_pins` sketch. If the car says "The sketch on the UNO Q has no I2C", yours
+is from before this was added: flash it again.
+
+Wiring, with the power off:
+
+| Device | Board |
+|---|---|
+| VCC (or VIN) | **3.3 V** |
+| GND | GND |
+| SDA | SDA (D20) |
+| SCL | SCL (D21) |
+
+Several devices can share those two pins. D20 and D21 have pull-ups on the
+board. A4 (SDA) and A5 (SCL) are a second bus, but with no pull-ups of their own;
+most breakout boards have them.
+
+Install the drivers you need, in the venv:
+
+```bash
+uv pip install adafruit-circuitpython-ssd1306    # display
+uv pip install adafruit-circuitpython-bno08x     # IMU
+```
+
+In `myconfig.py`:
+
+```python
+UNOQ_I2C_BUS = 0                # 0 is D20/D21, 2 is A4/A5
+
+USE_SSD1306_128_32 = True       # the display
+SSD1306_RESOLUTION = 1          # 1 = 128x32, 2 = 128x64
+
+HAVE_IMU = True                 # the IMU
+IMU_SENSOR = "bno08x"           # the only one that works here
+IMU_ADDRESS = 0x4A              # or 0x4B; the default, 0x68, is another sensor's
+```
+
+Check that the MCU can see them, while the car is not driving:
+
+```bash
+python -c "from donkeycar.parts.unoq import UnoQI2C; print([hex(a) for a in UnoQI2C(0).scan()])"
+```
+
+A display is normally `0x3c`, a BNO08x `0x4a` or `0x4b`. An empty list means a
+wiring or power problem.
+
+What to expect:
+
+- **It is slow.** The link to the MCU carries about 11 bytes per millisecond, and
+  the servo and motor share it. A short transfer takes about 10 ms.
+- **The IMU gives 10 readings a second,** not the 20 of other boards. A loop
+  reads the latest one, normally at most about 0.1 s old. With a display too, it
+  can occasionally be about a second old, so leave the display off if you
+  steer by the IMU.
+- **The display is redrawn at most once a second,** and only when its text
+  changes. That can make a pin write up to about 40 ms late, against 13 ms
+  normally.
+- **A loose I2C wire does not stop the car.** Transfers fail with an error while
+  the servo and motor carry on, and work again when the wire is back. The
+  display sets itself up again. An IMU that lost power does not: restart the car
+  program.
+
+In your own code, `UnoQI2C(0)` takes the place of `busio.I2C(board.SCL, board.SDA)`,
+so other Adafruit I2C drivers should work too. Their PCA9685 driver does.
 
 ## Diagnostic sketches
 
@@ -568,11 +634,10 @@ means disabling `arduino-router`, which owns that UART and drives MCU reset
 over `gpiochip1`, and nobody appears to have run MicroPython on this board's
 STM32 yet. It is a spike worth doing before it is a plan worth committing to.
 
-## Why there are no CircuitPython sensor drivers
+## Why `import board` fails
 
 `adafruit-platformdetect` does not recognise the Uno Q — it reports both chip
-and board as `None` — so `import board` raises, and every
-`adafruit-circuitpython-*` driver needs it:
+and board as `None` — so Adafruit's `import board` raises:
 
 ```
 >>> import board
@@ -584,12 +649,8 @@ Forcing a generic board does not help, so do not spend time on it. With
 `board.SCL` and `board.SDA`, but constructing the bus then fails with
 `ImportError: cannot import name 'i2cPorts' from 'microcontroller.pin'`.
 
-This costs the drive train nothing, since the MCU handles it. It does mean
-`parts/imu.py`, `parts/lidar.py` and `parts/oled.py` will not import on this
-board, and the `unoq` extra deliberately omits those drivers rather than
-installing packages that cannot work. Reaching an I2C sensor here means going
-through the MCU, the same way the servo does — see Phase 4 of
-`ARDUINO_UNO_Q_PLAN.md`.
+Most `adafruit-circuitpython-*` drivers do not need it. They need an I2C bus
+object, and donkeycar provides one: see "I2C devices".
 
 ## Optional: kivy
 

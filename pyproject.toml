@@ -64,13 +64,10 @@ unoq = [
     # stock image, so every dependency here must ship an aarch64 wheel or be
     # pure Python.
     #
-    # There is deliberately no PCA9685 or CircuitPython driver here.  The
-    # Arduino header belongs to the board's STM32U585, not to Linux, so no
-    # I2C device on it is reachable from here and adafruit-platformdetect does
-    # not recognise the board at all -- `import board` raises, which is what
-    # every adafruit-circuitpython-* driver needs.  The MCU drives the servo
-    # and ESC directly instead, as UNOQ pins; see donkeycar/parts/pins.py and
-    # arduino/unoq_pins/.
+    # There is deliberately no PCA9685 driver here: the MCU drives the servo
+    # and ESC directly, as UNOQ pins; see donkeycar/parts/pins.py and
+    # arduino/unoq_pins/.  The drivers for an I2C display or IMU are optional;
+    # see "I2C devices" in ARDUINO_UNO_Q_SETUP.md.
     #
     # msgpack is for talking MsgPack-RPC to arduino-router, which is how we
     # reach the MCU.  Arduino's own client for this ships only inside App

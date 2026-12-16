@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from typing import Any, Optional
 import time
 
 SENSOR_MPU6050 = 'mpu6050'
@@ -95,26 +96,72 @@ class IMU:
         self.on = False
 
 
+class _ReadHeaderOnce:
+    """
+    An I2C bus for Adafruit's BNO08x driver, for when each transfer is slow.
+
+    The driver reads a packet's 4-byte header to see if one is waiting, reads
+    the same header again, then reads the packet.  This answers the second
+    read from the first, saving a third of the transfers.
+    """
+    HEADER = 4
+
+    def __init__(self, i2c: Any) -> None:
+        self._i2c = i2c
+        self._header = b""      # of a packet that is waiting to be read
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._i2c, name)
+
+    def writeto(self, address: int, buffer: Any, **kwargs: Any) -> None:
+        self._header = b""
+        self._i2c.writeto(address, buffer, **kwargs)
+
+    def readfrom_into(self, address: int, buffer: Any, *, start: int = 0, end: Optional[int] = None) -> None:
+        stop = len(buffer) if end is None else end
+        is_header = stop - start == self.HEADER
+        if is_header and self._header:
+            buffer[start:stop] = self._header
+            return
+        self._header = b""
+        self._i2c.readfrom_into(address, buffer, start=start, end=stop)
+        if is_header and any(buffer[start:start + 2]):      # its length: not empty
+            self._header = bytes(buffer[start:stop])
+
+
 class Bno08xIMU:
     """
     Installation:
     pip install adafruit-circuitpython-bno08x
     """
 
-    def __init__(self, poll_delay=0.0166, addr=0x4A):
-        import board
-        import busio
+    def __init__(self, poll_delay=0.0166, addr=0x4A,
+                 i2c: Optional[Any] = None,
+                 report_interval_us: int = 50_000):
+        """
+        :param i2c: the I2C bus to use, with busio.I2C's methods, such as an
+                    Arduino UNO Q's (unoq.shared_i2c); by default the one on
+                    the board's SCL and SDA pins
+        :param report_interval_us: how often the sensor reports each of the
+                    three readings.  Reading them must take less time than
+                    this, or the driver never catches up and poll() never
+                    returns.
+        """
         from adafruit_bno08x.i2c import BNO08X_I2C
         from adafruit_bno08x import BNO_REPORT_ACCELEROMETER, BNO_REPORT_GYROSCOPE, BNO_REPORT_ROTATION_VECTOR
 
         # Initialize I2C bus
-        self.i2c = busio.I2C(board.SCL, board.SDA)
-        self.sensor = BNO08X_I2C(self.i2c, address=addr)
+        self._given_i2c = i2c is not None
+        if i2c is None:
+            import board
+            import busio
+            i2c = busio.I2C(board.SCL, board.SDA)
+        self.i2c = i2c
+        self.sensor = BNO08X_I2C(_ReadHeaderOnce(i2c) if self._given_i2c else i2c, address=addr)
 
         # Explicitly enable the streams needed for navigation and fusion
-        self.sensor.enable_feature(BNO_REPORT_ACCELEROMETER)
-        self.sensor.enable_feature(BNO_REPORT_GYROSCOPE)
-        self.sensor.enable_feature(BNO_REPORT_ROTATION_VECTOR)
+        for feature in (BNO_REPORT_ACCELEROMETER, BNO_REPORT_GYROSCOPE, BNO_REPORT_ROTATION_VECTOR):
+            self.sensor.enable_feature(feature, report_interval_us)
 
         # self.accel = {'x': 0., 'y': 0., 'z': 0.}
         # self.gyro = {'x': 0., 'y': 0., 'z': 0.}
@@ -165,6 +212,8 @@ class Bno08xIMU:
 
     def shutdown(self):
         self.on = False
+        if self._given_i2c:
+            self.i2c.deinit()
 
 
 if __name__ == "__main__":

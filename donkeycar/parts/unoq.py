@@ -23,7 +23,7 @@ Config (see the unoq section of myconfig.py):
     UNOQ_STOPPED_PWM        pulse width for neutral throttle
     UNOQ_MAX_REVERSE        pulse width for full reverse
 """
-from typing import Any, List, Optional, Protocol, Tuple, Union
+from typing import Any, Dict, List, Optional, Protocol, Tuple, Union
 import errno
 import logging
 import threading
@@ -381,10 +381,11 @@ class UnoQI2C:
         if bus not in self.PINS or isinstance(bus, bool):
             raise ValueError(f"UNO Q I2C bus must be one of {sorted(self.PINS)}, not {bus!r}")
         self.bus = bus
-        self._bridge: _Caller = bridge if bridge is not None else unoq_bridge.shared_bridge()
+        self.bridge: _Caller = bridge if bridge is not None else unoq_bridge.shared_bridge()
         self._lock = threading.Lock()       # try_lock/unlock, for the drivers
+        self.closed = False
         try:
-            code = self._bridge.call("i2c_open", bus, timeout=self._TIMEOUT)
+            code = self.bridge.call("i2c_open", bus, timeout=self._TIMEOUT)
         except UnoQBridgeError as e:
             if "not available" in str(e):
                 raise RuntimeError(
@@ -397,9 +398,12 @@ class UnoQI2C:
             raise RuntimeError(f"UNO Q I2C bus {bus} would not start: {unoq_bridge.errno_name(code)}")
 
     def deinit(self) -> None:
-        """Give the pins back: they become plain inputs."""
+        """Give the pins back: they become plain inputs.  Idempotent."""
+        if self.closed:
+            return
+        self.closed = True
         try:
-            self._bridge.call("i2c_close", self.bus, timeout=self._TIMEOUT)
+            self.bridge.call("i2c_close", self.bus, timeout=self._TIMEOUT)
         except UnoQBridgeError as e:
             logger.warning(f"UNO Q I2C bus {self.bus}: could not release the pins: {e}")
 
@@ -476,8 +480,10 @@ class UnoQI2C:
         return data
 
     def _call(self, method: str, *params: Any) -> Any:
+        if self.closed:     # the sketch would open it again
+            raise OSError(errno.ENODEV, f"UNO Q I2C bus {self.bus} is closed")
         try:
-            return self._bridge.call(method, *params, timeout=self._TIMEOUT)
+            return self.bridge.call(method, *params, timeout=self._TIMEOUT)
         except UnoQBridgeError as e:
             raise OSError(errno.EIO, f"UNO Q I2C bus {self.bus}: {e}") from e
 
@@ -491,3 +497,24 @@ class UnoQI2C:
         if code:
             device = "" if address is None else f", device 0x{address:02x}"
             raise OSError(-code, f"UNO Q I2C bus {self.bus}{device}: {unoq_bridge.errno_name(code)}")
+
+
+_shared_i2c: Dict[int, UnoQI2C] = {}
+_shared_i2c_lock = threading.Lock()
+
+
+def shared_i2c(bus: int, address: str = DEFAULT_ADDRESS) -> UnoQI2C:
+    """
+    The process-wide object for an I2C bus, so that devices on one bus share
+    its lock.  Whichever part shuts down first closes it for all.
+    :param bus: as for UnoQI2C
+    :param address: the router's address
+    :except: as for UnoQI2C
+    """
+    bridge = unoq_bridge.shared_bridge(address)
+    with _shared_i2c_lock:
+        existing = _shared_i2c.get(bus)
+        if existing is None or existing.closed or existing.bridge is not bridge:
+            existing = UnoQI2C(bus, bridge=bridge)
+            _shared_i2c[bus] = existing
+        return existing

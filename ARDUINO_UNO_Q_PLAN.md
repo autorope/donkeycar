@@ -278,11 +278,12 @@ None of these block Phases 0–1, but all block Phase 3:
         within 10 us. Drive loop: 30.0 Hz throughout. SCL held low: each
         transfer blocked for 510 ms, while pin writes took 9.5 ms at most,
         with no failsafe trips or resets, and the bus worked again when
-        released. Ed unplugged SDA, SCL and VCC in turn during a 15-minute
-        run: no trips, no resets, and I2C worked afterwards. That run's
-        log was lost to a Wi-Fi drop, so what each unplugging did to the
-        transfers is not recorded. The chip kept its registers with VCC out,
-        so recovery from a device losing power is not tested. The servo
+        released. Ed unplugged SDA, then SCL, then SDA, SCL and VCC, during a
+        15-minute run: transfers failed with an error at once and worked again
+        when the wires were back; the slowest pin write was 13.0 ms, with no
+        trips or resets. With VCC out the chip's LED was off but it kept its
+        registers, on charge left in a capacitor or power from its signal
+        wires, so a device that forgets its settings is not tested. The servo
         pulses themselves were not measured under load; the MCU's timer
         makes them, and only the writes that change them can be late.)
   - [ ] **4.1.2** Let `OLEDPart` and `Bno08xIMU` use it, with a setting in the
@@ -291,6 +292,17 @@ None of these block Phases 0–1, but all block Phase 3:
         template test with the setting on; other boards behave as before. On
         the board, only with the real devices: text on the display, and
         plausible IMU readings with their rate measured.
+        (Built 2026-12-16; **open until a real display or IMU is connected.**
+        Adafruit's drivers pass against simulated devices, and the setting
+        works in the complete template. On the board, with each simulated
+        transfer also made for real, at the same length, to the PCA9685, and a
+        30 Hz drive loop that never slowed: the IMU driver at its usual 50 ms
+        interval never caught up, so the car would have had no readings at
+        all. It reads each packet's header twice; answering the second from
+        the first, and asking for a reading every 100 ms, gives 10 a second,
+        with polls of at most 0.11 s. With the display too, polls took up to
+        1.2 s, and pin writes up to 34 ms. The simulated sensor sends one
+        reading per packet, the worst case; a real one may do better.)
   - [ ] **4.1.3** MPU6050 and MPU9250. Deferred unless someone has the sensor:
         see the design.
 

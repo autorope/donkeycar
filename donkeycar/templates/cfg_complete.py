@@ -120,6 +120,11 @@ SSD1306_128_32_I2C_ROTATION = 0
 # OLED Resolution: 1 = 128x32, 2 = 128x64.
 SSD1306_RESOLUTION = 1
 
+# On an Arduino UNO Q, the I2C bus that the OLED display and a bno08x IMU are
+# on: 0 for the pins D20 (SDA) and D21 (SCL), 2 for A4 (SDA) and A5 (SCL).
+# None on every other board. See "I2C devices" in ARDUINO_UNO_Q_SETUP.md.
+UNOQ_I2C_BUS = None
+
 
 # ------------------------------------------------------------------------------
 # INPUT DEVICES (JOYSTICK / CONTROLLER)

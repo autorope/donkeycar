@@ -10,22 +10,22 @@ import pytest
 pytest.importorskip("msgpack")
 
 from donkeycar.parts import unoq_bridge  # noqa: E402
-from donkeycar.parts.unoq import UnoQI2C  # noqa: E402
+from donkeycar.parts.unoq import UnoQI2C, shared_i2c  # noqa: E402
 from donkeycar.parts.unoq_bridge import UnoQBridgeError  # noqa: E402
 
 from .unoq_fake import FakeMCU, FakeRegisters  # noqa: E402
 
 
 @pytest.fixture
-def mcu() -> FakeMCU:
-    fake = FakeMCU()
-    fake.i2c_devices[(0, 0x40)] = FakeRegisters()
-    return fake
+def device() -> FakeRegisters:
+    return FakeRegisters()
 
 
 @pytest.fixture
-def device(mcu: FakeMCU) -> FakeRegisters:
-    return mcu.i2c_devices[(0, 0x40)]
+def mcu(device: FakeRegisters) -> FakeMCU:
+    fake = FakeMCU()
+    fake.i2c_devices[(0, 0x40)] = device
+    return fake
 
 
 @pytest.fixture
@@ -178,6 +178,24 @@ def test_old_sketch_says_to_flash_again(mcu: FakeMCU) -> None:
 def test_uses_the_shared_connection(mcu: FakeMCU, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(unoq_bridge, "shared_bridge", lambda: mcu)
     assert UnoQI2C(0).scan() == [0x40]
+
+
+def test_shared_bus_is_one_object_until_closed(mcu: FakeMCU, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Devices on one bus must share its lock."""
+    monkeypatch.setattr(unoq_bridge, "shared_bridge", lambda address: mcu)
+    first = shared_i2c(0)
+    assert shared_i2c(0) is first
+    assert shared_i2c(2) is not first
+    first.deinit()
+    assert shared_i2c(0) is not first
+
+
+def test_closed_bus_is_not_opened_again_by_a_late_transfer(mcu: FakeMCU, i2c: UnoQI2C) -> None:
+    i2c.deinit()
+    i2c.deinit()
+    with pytest.raises(OSError, match="closed"):
+        i2c.writeto(0x40, b"\x00")
+    assert mcu.call("pin_mode", 20, 1) == 0
 
 
 def test_deinit_survives_a_dead_bridge(mcu: FakeMCU, i2c: UnoQI2C) -> None:

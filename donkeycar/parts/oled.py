@@ -1,27 +1,34 @@
 # requires the Adafruit ssd1306 library: pip install adafruit-circuitpython-ssd1306
 
 
+from typing import Any, List, Optional
+import logging
 import os
 import re
 import subprocess
 import time
-from board import SCL, SDA
-import busio
 from PIL import Image, ImageDraw, ImageFont
 import adafruit_ssd1306
+
+logger = logging.getLogger(__name__)
 
 
 class OLEDDisplay(object):
     '''
     Manages drawing of text on the OLED display.
     '''
-    def __init__(self, rotation=0, resolution=1):
+    def __init__(self, rotation=0, resolution=1, i2c: Optional[Any] = None):
+        '''
+        :param i2c: the I2C bus to use, with busio.I2C's methods; by default
+                    the one on the board's SCL and SDA pins
+        '''
+        self.i2c = i2c
         # Placeholder
         self._EMPTY = ''
         # Total number of lines of text
         self._SLOT_COUNT = 4
         self.slots = [self._EMPTY] * self._SLOT_COUNT
-        self.display = None
+        self.display: Any = None
         self.rotation = rotation
         if resolution == 2:
             self.height = 64
@@ -34,11 +41,15 @@ class OLEDDisplay(object):
         '''
         if self.display is None:
             # Create the I2C interface.
-            i2c = busio.I2C(SCL, SDA)
+            if self.i2c is None:
+                # Not at the top: these fail on boards Blinka does not know.
+                from board import SCL, SDA
+                import busio
+                self.i2c = busio.I2C(SCL, SDA)
             # Create the SSD1306 OLED class.
             # The first two parameters are the pixel width and pixel height. Change these
             # to the right size for your display!
-            self.display = adafruit_ssd1306.SSD1306_I2C(128, self.height, i2c)
+            self.display = adafruit_ssd1306.SSD1306_I2C(128, self.height, self.i2c)
             self.display.rotation = self.rotation
 
             self.display.fill(0)
@@ -91,8 +102,20 @@ class OLEDPart(object):
     '''
     The part that updates status on the oled display.
     '''
-    def __init__(self, rotation, resolution, auto_record_on_throttle=False):
-        self.oled = OLEDDisplay(rotation, resolution)
+    # Seconds between redraws when given a bus.
+    REFRESH_S = 1.0
+
+    def __init__(self, rotation, resolution, auto_record_on_throttle=False,
+                 i2c: Optional[Any] = None):
+        '''
+        :param i2c: an I2C bus to use instead of the board's own, such as an
+                    Arduino UNO Q's (unoq.shared_i2c).  That one is slow, and
+                    shared with the servo and motor, so the display is then
+                    redrawn only when its text changes, at most once a
+                    REFRESH_S, and I/O errors do not end the part.
+        '''
+        self.i2c = i2c
+        self.oled = OLEDDisplay(rotation, resolution, i2c)
         self.oled.init_display()
         self.on = False
         if auto_record_on_throttle:
@@ -152,12 +175,38 @@ class OLEDPart(object):
     def update(self):
         self.on = True
         # Run threaded loop by itself
+        if self.i2c is not None:
+            self._update_when_changed()
+            return
         while self.on:
             self.update_slots()
+
+    def _update_when_changed(self) -> None:
+        shown: Optional[List[Optional[str]]] = None
+        failed = False
+        while self.on:
+            text = [self.eth0, self.wlan0, self.recording, self.user_mode]
+            try:
+                if failed:
+                    # It may have lost power, and with it its settings.
+                    self.oled.display.init_display()
+                if failed or text != shown:
+                    self.update_slots()
+                    shown = text
+                    if failed:
+                        logger.info("The OLED display is working again.")
+                    failed = False
+            except OSError as e:
+                if self.on and not failed:
+                    logger.error(f"The OLED display failed, will keep trying: {e}")
+                failed = True
+            time.sleep(self.REFRESH_S)
 
     def shutdown(self):
         self.oled.clear_display()
         self.on = False
+        if self.i2c is not None:
+            self.i2c.deinit()
 
     @classmethod
     def get_ip_address(cls, interface):

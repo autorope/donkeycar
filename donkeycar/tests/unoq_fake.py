@@ -3,9 +3,10 @@ A stand-in for the UNO Q's router bridge running the arduino/unoq_pins
 sketch, for tests of the pin writer and the UNOQ pin provider.
 """
 import errno
+import struct
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from donkeycar.parts.unoq_bridge import UnoQBridgeError
 
@@ -52,6 +53,91 @@ class FakeRegisters:
         return value
 
 
+class FakeSSD1306:
+    """A display: keeps its settings and the last whole frame sent to it."""
+
+    def __init__(self, width: int = 128, height: int = 32) -> None:
+        self.size = width * height // 8
+        self.commands: List[int] = []
+        self.frames: List[bytes] = []
+
+    def transfer(self, out: bytes, in_len: int) -> bytes:
+        if out[:1] == b"\x80":                       # one command byte
+            self.commands.append(out[1])
+        elif out[:1] == b"\x40":                     # the frame, in one go
+            assert len(out) == self.size + 1, "a frame must be one transfer"
+            self.frames.append(out[1:])
+        return bytes(in_len)
+
+    @property
+    def is_on(self) -> bool:
+        power = [c for c in self.commands if c in (0xAE, 0xAF)]
+        return bool(power) and power[-1] == 0xAF
+
+
+class FakeBno08x:
+    """
+    An IMU speaking enough of its packet protocol for Adafruit's driver:
+    reset, product id, enabling a reading, and then reports of fixed values,
+    one per packet (the worst case for the host), at the interval asked for.
+    """
+    ACCEL, GYRO, QUAT = 1, 2, 5
+    # id -> (raw values, report length); Q8, Q9 and Q14 fixed point
+    REPORTS = {ACCEL: ((256, 512, 2560), 10), GYRO: ((512, -512, 256), 10),
+               QUAT: ((0, 0, 0, 16384), 14)}
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock = clock
+        self.packets: List[bytes] = []
+        self.interval: Dict[int, float] = {}
+        self.due: Dict[int, float] = {}
+        self.sequence = 0
+        self.reports_sent = 0
+
+    def _queue(self, channel: int, data: bytes) -> None:
+        self.sequence = (self.sequence + 1) % 256
+        self.packets.append(struct.pack("<HBB", len(data) + 4, channel, self.sequence) + data)
+
+    def _queue_due_reports(self) -> None:
+        for report, when in sorted(self.due.items(), key=lambda item: item[1]):
+            while when <= self.clock():
+                values, length = self.REPORTS[report]
+                body = struct.pack(f"<BBBB{len(values)}h", report, 0, 3, 0, *values)
+                self._queue(3, b"\xfb\0\0\0\0" + body.ljust(length, b"\0"))
+                self.reports_sent += 1
+                when += self.interval[report]
+            self.due[report] = when
+
+    def transfer(self, out: bytes, in_len: int) -> bytes:
+        if len(out) >= 5:
+            channel, data = out[2], out[4:]
+            if channel == 1 and data[0] == 1:       # reset
+                self.interval.clear()
+                self.due.clear()
+                self.packets.clear()
+                self._queue(0, bytes(272))          # its advertisement: a long packet
+            elif channel == 2 and data[0] == 0xF9:  # product id request
+                self._queue(2, struct.pack("<BBBBIIHH", 0xF8, 0, 3, 2, 10003608, 1, 7, 0))
+            elif channel == 2 and data[0] == 0xFD:  # enable a reading
+                report, microseconds = data[1], struct.unpack_from("<I", data, 5)[0]
+                self.interval[report] = microseconds / 1e6
+                self.due[report] = self.clock() + microseconds / 1e6
+                self._queue(2, struct.pack("<BB", 0xFC, report).ljust(17, b"\0"))
+        if not in_len:
+            return b""
+        self._queue_due_reports()
+        if not self.packets:
+            return bytes(in_len)
+        packet = self.packets[0]
+        if in_len >= len(packet):
+            self.packets.pop(0)
+        return packet[:in_len].ljust(in_len, b"\0")
+
+
+class I2cDevice(Protocol):
+    def transfer(self, out: bytes, in_len: int) -> bytes: ...
+
+
 class FakeMCU:
     """
     Answers the calls the writer makes the way the unoq_pins sketch does,
@@ -75,7 +161,7 @@ class FakeMCU:
         self.quad_data: Dict[int, int] = {}     # quadrature clock -> data pin
         self.old_sketch = False                 # True: no watch_debounced
         self.handlers: Dict[str, Callable[..., Any]] = {}
-        self.i2c_devices: Dict[Tuple[int, int], FakeRegisters] = {}   # (bus, address)
+        self.i2c_devices: Dict[Tuple[int, int], I2cDevice] = {}   # (bus, address)
         self.i2c_open: Dict[int, bool] = {}
         self.i2c_filled = b""
         self.i2c_received = b""
