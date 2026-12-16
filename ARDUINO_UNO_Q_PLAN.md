@@ -259,10 +259,67 @@ None of these block Phases 0–1, but all block Phase 3:
 
 ### Phase 4 — beyond the minimum (optional, later)
 
-- [ ] **4.1** Reach I2C sensors through the MCU, the way the servo is: a
-      sketch exposing `i2c_write` / `i2c_write_read` over the bridge, and a
-      `busio.I2C`-compatible object on the Linux side, so `imu.py`,
-      `lidar.py` and `oled.py` can work on this board.
+- [ ] **4.1** Reach I2C sensors through the MCU, so `oled.py` and `imu.py`
+      can work on this board. (`lidar.py` was listed here by mistake: the
+      lidars it supports are serial.) See the design below.
+  - [ ] **4.1.1** The I2C link: new calls in `arduino/unoq_pins/` and a bus
+        object on the Linux side that Adafruit's drivers accept.
+        *Verify:* unit tests against the fake bridge. On the board, with a
+        PCA9685 on D20/D21: registers read back as written, one at a time and
+        in blocks; Adafruit's own PCA9685 driver sets 60 Hz and two pulse
+        widths, and the MCU measures them on D8 and D10. An address with
+        nothing on it gives an `OSError`. All of it again after an MCU reset.
+        With the 30 Hz drive loop running, transfers do not disturb the servo
+        pulses, and unplugging SDA or SCL does not reset the MCU.
+  - [ ] **4.1.2** Let `OLEDPart` and `Bno08xIMU` use it, with a setting in the
+        templates and a section in the setup guide.
+        *Verify:* unit tests run both real drivers against a fake bus, and a
+        template test with the setting on; other boards behave as before. On
+        the board, only with the real devices: text on the display, and
+        plausible IMU readings with their rate measured.
+  - [ ] **4.1.3** MPU6050 and MPU9250. Deferred unless someone has the sensor:
+        see the design.
+
+  **Design for 4.1 (draft, awaiting Ed's approval).**
+  - **What is there now (checked 2026-12-15).** The PCA9685 on D20/D21 answers
+    at 0x40 and 0x70 on `Wire`. (The earlier scan, in section 6, found it on
+    `Wire2`, which is A4/A5.) `import board` fails on this board, but `busio`
+    and Adafruit's bus, PCA9685 and SSD1306 drivers all import. They only need
+    an object with `busio.I2C`'s methods, so no Blinka support is needed.
+  - **Bus object.** `UnoQI2C` in `donkeycar/parts/unoq.py`, with `busio.I2C`'s
+    methods: `try_lock`, `unlock`, `scan`, `writeto`, `readfrom_into`,
+    `writeto_then_readfrom`, `deinit`. Failures raise `OSError`, as `busio`'s
+    do. Nothing is retried: repeating a write is not always harmless.
+  - **Setting.** `UNOQ_I2C_BUS = None` keeps today's `board`/`busio` code.
+    `0` is D20/D21, `1` the bus the core calls `Wire1` (I2C4, not on the
+    header; untested) and `2` is A4/A5, as the core numbers them. An I2C bus
+    claims its two header pins, and using them as `UNOQ` pins at the same time
+    is an error.
+  - **One transfer on the wire, however long.** A bridge request must fit in
+    256 bytes. A 128x64 display writes 1,025 bytes at a time and the BNO08x
+    driver reads up to 512, and neither survives being cut into separate I2C
+    transfers. So the sketch keeps a buffer: the host fills it in pieces, asks
+    for one transfer, then collects the reply in pieces. Anything that fits in
+    one request takes one round trip. If the MCU resets in between, the
+    transfer is refused, not sent with part of the data.
+  - **Write-then-read uses a repeated start,** by calling Zephyr's
+    `i2c_write_read`. The core's `Wire` ignores the "no stop" argument and
+    always sends a stop.
+  - **A loose sensor wire must not stop the car.** Zephyr waits up to 500 ms
+    for a stuck bus, and our hardware watchdog resets the MCU after 500 ms
+    without `loop()`. So these calls must not run in `loop()`, where the pin
+    calls run. Plan: register them with `Bridge.provide`, which runs them in
+    the bridge's own thread, with the host sending one at a time. This is the
+    riskiest part, so build and test it first; if pin calls still stall, use
+    a separate thread.
+  - **Cost.** At about 7 ms per round trip, a short transfer is one trip. A
+    full 128x64 display frame is about six, plus about 25 ms on the wire.
+    To be measured, along with what it does to the drive loop.
+  - **Why 4.1.3 is deferred.** The `mpu6050` package reads one byte at a time,
+    at least 14 per sample, so about 100 ms each: 10 readings a second, with
+    the bridge busy throughout. It would need our own block read, and both
+    packages use Linux's `smbus` rather than `busio`. Neither can be tested
+    with a PCA9685.
 - **4.2** ~~Add a libgpiod-backed `PinProvider` for `/dev/gpiochip*`.~~
   **Dropped (Ed, 2026-12-15).** The header pins belong to the MCU and the
   `UNOQ` pin provider covers them (Phase 6). This would only have reached
