@@ -2,6 +2,7 @@
 A stand-in for the UNO Q's router bridge running the arduino/unoq_pins
 sketch, for tests of the pin writer and the UNOQ pin provider.
 """
+import errno
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -9,11 +10,46 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from donkeycar.parts.unoq_bridge import UnoQBridgeError
 
 EPERM, EINVAL, EBUSY = -1, -22, -16
+EIO, ENODATA = -errno.EIO, -errno.ENODATA
+MODE_I2C = 6
 
 # Arduino pin numbers sharing an EXTI line: D0/A3, D1/A2, D3/A5, D5/D20,
 # D6/A4, D8/A0
 EXTI_PARTNER = {0: 17, 1: 16, 3: 19, 5: 20, 6: 18, 8: 14}
 EXTI_PARTNER.update({b: a for a, b in list(EXTI_PARTNER.items())})
+
+
+# I2C bus -> its Arduino pin numbers on the header
+I2C_PINS: Dict[int, Tuple[int, ...]] = {0: (20, 21), 1: (), 2: (18, 19)}
+
+
+class FakeRegisters:
+    """
+    An I2C device like the PCA9685: the first byte written picks a register,
+    and reads and writes step on from there, wrapping.
+    """
+
+    def __init__(self, size: int = 256) -> None:
+        self.registers = bytearray(size)
+        self.at = 0
+        self.transfers: List[Tuple[bytes, int]] = []    # (written, bytes read)
+
+    def transfer(self, out: bytes, in_len: int) -> bytes:
+        self.transfers.append((out, in_len))
+        if out:
+            self.at = out[0]
+        for value in out[1:]:
+            self._step_write(value)
+        return bytes(self._step_read() for _ in range(in_len))
+
+    def _step_write(self, value: int) -> None:
+        self.registers[self.at] = value
+        self.at = (self.at + 1) % len(self.registers)
+
+    def _step_read(self) -> int:
+        value = self.registers[self.at]
+        self.at = (self.at + 1) % len(self.registers)
+        return value
 
 
 class FakeMCU:
@@ -39,6 +75,10 @@ class FakeMCU:
         self.quad_data: Dict[int, int] = {}     # quadrature clock -> data pin
         self.old_sketch = False                 # True: no watch_debounced
         self.handlers: Dict[str, Callable[..., Any]] = {}
+        self.i2c_devices: Dict[Tuple[int, int], FakeRegisters] = {}   # (bus, address)
+        self.i2c_open: Dict[int, bool] = {}
+        self.i2c_filled = b""
+        self.i2c_received = b""
 
     def call(self, method: str, *params: Any, timeout: Optional[float] = None) -> Any:
         if self.delay:
@@ -51,6 +91,8 @@ class FakeMCU:
                 return [self.boot, self.trips]
             if method == "pin_mode":
                 pin, mode = params
+                if self.modes.get(pin) == MODE_I2C:
+                    return EBUSY
                 self.modes[pin] = mode
                 self.watched.pop(pin, None)
                 if mode in (1, 4):                  # output, low or high
@@ -107,7 +149,60 @@ class FakeMCU:
                     else:
                         self.values[pin] = value
                 return reply
+            if method.startswith("i2c_") and not self.old_sketch:
+                assert all(len(p) <= 200 for p in params if isinstance(p, bytes)), \
+                    "a request must fit in the bridge's 256 bytes"
+                return getattr(self, "_" + method)(*params)
             raise UnoQBridgeError(f"Remote error from {method!r}: [2, 'method {method} not available']")
+
+    def _i2c_open(self, bus: int) -> int:
+        if self.i2c_open.get(bus):
+            return 0
+        if any(self.modes.get(p, 0) not in (0, 2, 3) or p in self.watched for p in I2C_PINS[bus]):
+            return EBUSY
+        self.modes.update({p: MODE_I2C for p in I2C_PINS[bus]})
+        self.i2c_open[bus] = True
+        return 0
+
+    def _i2c_close(self, bus: int) -> int:
+        self.i2c_open[bus] = False
+        self.modes.update({p: 0 for p in I2C_PINS[bus]})
+        return 0
+
+    def _i2c_run(self, bus: int, address: int, out: bytes, in_len: int) -> Tuple[int, bytes]:
+        code = self._i2c_open(bus)
+        if code:
+            return code, b""
+        device = self.i2c_devices.get((bus, address))
+        return (0, device.transfer(out, in_len)) if device else (EIO, b"")
+
+    def _i2c_transfer(self, bus: int, address: int, out: bytes, in_len: int) -> bytes:
+        code, data = self._i2c_run(bus, address, out, in_len)
+        return bytes([-code]) + data
+
+    def _i2c_fill(self, offset: int, data: bytes) -> int:
+        if offset == 0:
+            self.i2c_filled = b""
+        if offset != len(self.i2c_filled):
+            return ENODATA
+        self.i2c_filled += data
+        return 0
+
+    def _i2c_exchange(self, bus: int, address: int, out_len: int, in_len: int) -> int:
+        self.i2c_received = b""
+        if out_len and out_len != len(self.i2c_filled):
+            return ENODATA
+        out, self.i2c_filled = self.i2c_filled[:out_len], b""
+        code, self.i2c_received = self._i2c_run(bus, address, out, in_len)
+        return code
+
+    def _i2c_fetch(self, offset: int, size: int) -> bytes:
+        if offset + size > len(self.i2c_received):
+            return bytes([-ENODATA])
+        return b"\0" + self.i2c_received[offset:offset + size]
+
+    def _i2c_scan(self, bus: int) -> bytes:
+        return b"\0" + bytes(sorted(a for b, a in self.i2c_devices if b == bus))
 
     def _line_taken(self, pin: int) -> bool:
         """Whether the pin's EXTI partner uses their interrupt line."""
@@ -132,6 +227,8 @@ class FakeMCU:
             self.values.clear()
             self.modes.clear()
             self.watched.clear()
+            self.i2c_open.clear()
+            self.i2c_filled = self.i2c_received = b""
 
     def named(self, method: str) -> List[Tuple[Any, ...]]:
         with self.lock:

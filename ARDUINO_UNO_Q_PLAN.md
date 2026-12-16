@@ -262,7 +262,7 @@ None of these block Phases 0–1, but all block Phase 3:
 - [ ] **4.1** Reach I2C sensors through the MCU, so `oled.py` and `imu.py`
       can work on this board. (`lidar.py` was listed here by mistake: the
       lidars it supports are serial.) See the design below.
-  - [ ] **4.1.1** The I2C link: new calls in `arduino/unoq_pins/` and a bus
+  - [x] **4.1.1** The I2C link: new calls in `arduino/unoq_pins/` and a bus
         object on the Linux side that Adafruit's drivers accept.
         *Verify:* unit tests against the fake bridge. On the board, with a
         PCA9685 on D20/D21: registers read back as written, one at a time and
@@ -271,6 +271,20 @@ None of these block Phases 0–1, but all block Phase 3:
         nothing on it gives an `OSError`. All of it again after an MCU reset.
         With the 30 Hz drive loop running, transfers do not disturb the servo
         pulses, and unplugging SDA or SCL does not reset the MCU.
+        (Done 2026-12-15. All of it passed, before and after a reset, with
+        writes up to 1,025 bytes and reads up to 250 checked by content. This
+        PCA9685's own clock runs 11% fast, 27.78 MHz rather than 25: 60 Hz
+        came out as 66.5 Hz until the driver was told so, then pulses were
+        within 10 us. Drive loop: 30.0 Hz throughout. SCL held low: each
+        transfer blocked for 510 ms, while pin writes took 9.5 ms at most,
+        with no failsafe trips or resets, and the bus worked again when
+        released. Ed unplugged SDA, SCL and VCC in turn during a 15-minute
+        run: no trips, no resets, and I2C worked afterwards. That run's
+        log was lost to a Wi-Fi drop, so what each unplugging did to the
+        transfers is not recorded. The chip kept its registers with VCC out,
+        so recovery from a device losing power is not tested. The servo
+        pulses themselves were not measured under load; the MCU's timer
+        makes them, and only the writes that change them can be late.)
   - [ ] **4.1.2** Let `OLEDPart` and `Bno08xIMU` use it, with a setting in the
         templates and a section in the setup guide.
         *Verify:* unit tests run both real drivers against a fake bus, and a
@@ -312,9 +326,12 @@ None of these block Phases 0–1, but all block Phase 3:
     the bridge's own thread, with the host sending one at a time. This is the
     riskiest part, so build and test it first; if pin calls still stall, use
     a separate thread.
-  - **Cost.** At about 7 ms per round trip, a short transfer is one trip. A
-    full 128x64 display frame is about six, plus about 25 ms on the wire.
-    To be measured, along with what it does to the drive loop.
+  - **Cost (measured).** The link to the MCU is a 115,200 baud serial line,
+    about 11 bytes per ms, and pin writes queue behind whatever is on it. 14
+    bytes, as from an IMU, take 10 ms. A full 128x64 display frame takes
+    244 ms in 64-byte pieces, so about four a second. Flat out, that raised
+    the slowest pin write from 10.6 to 17.1 ms. Pieces of 128 took 186 ms but
+    delayed pins by up to 21.8 ms; of 32, 365 ms and 13.2 ms. 64 was chosen.
   - **Why 4.1.3 is deferred.** The `mpu6050` package reads one byte at a time,
     at least 14 per sample, so about 100 ms each: 10 readings a second, with
     the bridge busy throughout. It would need our own block read, and both

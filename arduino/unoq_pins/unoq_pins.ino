@@ -82,8 +82,34 @@
  *                                  the counting.
  *   unwatch_edges(pin)             stop any kind of watching, pushing any
  *                                  edges still counted
+ *   i2c_open(bus)                  use two pins as an I2C bus, at 400 kHz:
+ *                                  bus 0 is D20/D21, 1 is the core's Wire1
+ *                                  (not on the header), 2 is A4/A5.  -EBUSY if
+ *                                  either pin is in use as anything but a
+ *                                  plain input.  Until i2c_close, the calls
+ *                                  above that would change those pins return
+ *                                  -EBUSY.
+ *   i2c_close(bus)                 the pins become plain inputs
+ *   i2c_transfer(bus, addr, out, in_len)
+ *                                  write the bytes `out` (may be empty), then
+ *                                  read in_len bytes (may be 0), with a
+ *                                  repeated start between.  Both empty just
+ *                                  asks whether the address answers.  Returns
+ *                                  bytes: an errno (0 for success), then what
+ *                                  was read.  Opens the bus if need be, so
+ *                                  nothing has to be redone after a reset.
+ *   i2c_fill(offset, bytes)        A request must fit in 256 bytes, so longer
+ *   i2c_exchange(bus, addr, out_len, in_len)
+ *   i2c_fetch(offset, len)         transfers go through a buffer here: fill
+ *                                  it in pieces from offset 0, exchange (one
+ *                                  transfer on the wire), fetch the reply in
+ *                                  pieces.  -ENODATA if the buffer does not
+ *                                  hold out_len bytes, e.g. after a reset.
+ *   i2c_scan(bus)                  bytes: an errno, then each address that
+ *                                  answers
  *   pin_state(pin)                 [mode, level or duty, hz, edge]; mode as
- *                                  for pin_mode, or 5 PWM, -1 never set up;
+ *                                  for pin_mode, or 5 PWM, 6 I2C, -1 never set
+ *                                  up;
  *                                  edge as for watch_edges, 4 RC, 5..7 is
  *                                  watch_debounced's edge + 4, 8 and 9 are
  *                                  watch_quadrature's mode + 7, 0 none
@@ -128,8 +154,10 @@
  * then also stops loop(), which the watchdog catches.
  */
 #include <Arduino_RouterBridge.h>
+#include <Wire.h>
 #include <errno.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/i2c.h>
 #include <zephyr/drivers/pwm.h>
 #include <zephyr/dt-bindings/pinctrl/stm32-pinctrl.h>   /* STM32_PORT_SHIFT etc. */
 
@@ -137,6 +165,7 @@
  * prototypes there, and they mention these. */
 
 using IntList = MsgPack::arr_t<int>;
+using Bytes   = MsgPack::bin_t<uint8_t>;
 using Stats   = MsgPack::map_t<MsgPack::str_t, int>;
 
 enum PinUse : int {
@@ -147,6 +176,7 @@ enum PinUse : int {
   MODE_INPUT_PD    = 3,
   MODE_OUTPUT_HIGH = 4,
   MODE_PWM         = 5,
+  MODE_I2C         = 6,
 };
 
 struct PinState {
@@ -189,6 +219,13 @@ struct PinctrlRef {
   const struct device *dev;
   uint32_t pinmux;      /* STM32_PINMUX(): port, line, mode */
   uint8_t  idx;         /* position in the device's "arduino" pinctrl state */
+};
+
+struct I2cBus {
+  const struct device *dev;
+  arduino::ZephyrI2C  *wire;
+  int sda;              /* Arduino pin numbers, or -1 if not on the header */
+  int scl;
 };
 
 /* Held while its variable is in scope. */
@@ -278,6 +315,20 @@ static int      edge_pushes  = 0;   /* pin_edges notifications sent */
 
 static const uint32_t EDGE_PUSH_MS = 10;
 static uint32_t last_edge_push_ms = 0;
+
+/* I2C.  In the order of the devicetree's i2cs, which the core names Wire,
+ * Wire1 and Wire2. */
+#define I2C_DEV(i) DEVICE_DT_GET(DT_PHANDLE_BY_IDX(ZU, i2cs, i))
+static const I2cBus i2c_buses[] = {
+  { I2C_DEV(0), &Wire,  20, 21 },
+  { I2C_DEV(1), &Wire1, -1, -1 },
+  { I2C_DEV(2), &Wire2, 18, 19 },
+};
+static bool     i2c_is_open[3];
+static const int I2C_BUFFER = 1100;        /* a 128x64 display writes 1025 */
+static uint8_t  i2c_buffer[I2C_BUFFER];
+static int      i2c_filled   = 0;          /* bytes waiting to be written */
+static int      i2c_received = 0;          /* bytes waiting to be fetched */
 
 /* ---------- pins ---------- */
 
@@ -390,6 +441,8 @@ static int write_one(int n, int value) {
  * Through Zephyr's GPIO API rather than attachInterrupt(): the core's
  * detachInterrupt() never releases the EXTI line (F6), so a pin's partner
  * could never be watched afterwards. */
+
+static bool is_i2c(int n) { return pins[n].mode == MODE_I2C; }
 
 static bool is_input(int n) {
   return pins[n].mode == MODE_INPUT || pins[n].mode == MODE_INPUT_PU ||
@@ -585,6 +638,7 @@ int rpc_pin_mode(int n, int mode) {
   if (!valid_pin(n)) return -EINVAL;
   if (mode < MODE_INPUT || mode > MODE_OUTPUT_HIGH) return -EINVAL;
   if (mode == MODE_INPUT_PD && board_pullup(n)) return -EINVAL;
+  if (is_i2c(n)) return -EBUSY;
   release(n);
   if (pins[n].mode == MODE_PWM) stop_pwm(n);
   int rc = configure_gpio(n, mode);
@@ -621,6 +675,7 @@ int rpc_pwm_set(int n, int hz, int duty) {
   if (duty < 0 || duty > 65536) return -EINVAL;
   PwmLimits lim = pwm_limits_of(i);
   if (hz < lim.min_hz || hz > lim.max_hz) return -ERANGE;
+  if (is_i2c(n)) return -EBUSY;
 
   /* One timer has one period register: a second pin asking for another
    * frequency would silently retime the first (Zephyr's driver allows it). */
@@ -748,6 +803,7 @@ int rpc_rc_attach(int st, int th, int mode) {
     for (int d = 0; d < c; d++) {
       if (want[d] == want[c]) return -EINVAL;
     }
+    if (is_i2c(want[c])) return -EBUSY;
   }
   rc_detach();
   for (int c = 0; c < 3; c++) {
@@ -837,6 +893,121 @@ Stats rpc_get_stats() {
   s["rc_pushes"]   = rc_pushes;
   s["samples"]     = samples;
   return s;
+}
+
+/* ---------- I2C ---------- *
+ * These run in the bridge's own thread (Bridge.provide), not in loop(): a bus
+ * held low by a fault blocks a transfer for up to 500 ms, as long as the
+ * hardware watchdog allows loop().  loop() goes on serving the pin calls
+ * meanwhile.  The host sends one I2C call at a time.  They do not count for
+ * the host-silence check, which is about the pins. */
+
+static bool valid_bus(int bus) { return bus >= 0 && bus < COUNT(i2c_buses); }
+
+static int i2c_open(int bus) {
+  if (!valid_bus(bus)) return -EINVAL;
+  PinLock lock;   /* not held during transfers, or a stuck bus would stop loop() */
+  if (i2c_is_open[bus]) return 0;
+  const I2cBus &b = i2c_buses[bus];
+  const int both[2] = {b.sda, b.scl};
+  for (int n : both) {
+    if (n < 0 || pins[n].mode == MODE_NONE) continue;
+    if (!is_input(n) || watches[n].edge != 0) return -EBUSY;
+  }
+  for (int n : both) {
+    if (n >= 0) pins[n] = {MODE_I2C, 0, 0};
+  }
+  b.wire->begin();
+  i2c_is_open[bus] = true;
+  return 0;
+}
+
+/* Write, read, or write then read, as one transaction.  0 or negative errno. */
+static int i2c_run(int bus, int addr, const uint8_t *out, int out_len, uint8_t *in, int in_len) {
+  if (addr < 0 || addr > 0x7F) return -EINVAL;
+  int rc = i2c_open(bus);
+  if (rc != 0) return rc;
+  const struct device *dev = i2c_buses[bus].dev;
+  if (in_len == 0) return i2c_write(dev, out, out_len, addr);
+  if (out_len == 0) return i2c_read(dev, in, in_len, addr);
+  return i2c_write_read(dev, addr, out, out_len, in, in_len);
+}
+
+int rpc_i2c_open(int bus) { return i2c_open(bus); }
+
+int rpc_i2c_close(int bus) {
+  if (!valid_bus(bus)) return -EINVAL;
+  PinLock lock;
+  if (!i2c_is_open[bus]) return 0;
+  const I2cBus &b = i2c_buses[bus];
+  b.wire->end();
+  i2c_is_open[bus] = false;
+  const int both[2] = {b.sda, b.scl};
+  for (int n : both) {
+    if (n < 0) continue;
+    configure_gpio(n, MODE_INPUT);
+    pins[n] = {MODE_INPUT, 0, 0};
+  }
+  return 0;
+}
+
+Bytes rpc_i2c_transfer(int bus, int addr, Bytes out, int in_len) {
+  Bytes reply(1, 0);
+  if (in_len < 0 || in_len > 255) {
+    reply[0] = EINVAL;
+    return reply;
+  }
+  reply.resize(1 + in_len);
+  int rc = i2c_run(bus, addr, out.data(), (int)out.size(), reply.data() + 1, in_len);
+  if (rc != 0) reply.resize(1);
+  reply[0] = (uint8_t)-rc;
+  return reply;
+}
+
+int rpc_i2c_fill(int offset, Bytes bytes) {
+  if (offset == 0) i2c_filled = 0;
+  if (offset != i2c_filled) return -ENODATA;
+  if (offset + (int)bytes.size() > I2C_BUFFER) return -EINVAL;
+  memcpy(i2c_buffer + offset, bytes.data(), bytes.size());
+  i2c_filled += (int)bytes.size();
+  return 0;
+}
+
+int rpc_i2c_exchange(int bus, int addr, int out_len, int in_len) {
+  i2c_received = 0;
+  if (out_len < 0 || in_len < 0 || in_len > I2C_BUFFER) return -EINVAL;
+  if (out_len != i2c_filled && out_len != 0) return -ENODATA;
+  i2c_filled = 0;
+  /* Reading over the bytes written is safe: the write finishes first. */
+  int rc = i2c_run(bus, addr, i2c_buffer, out_len, i2c_buffer, in_len);
+  if (rc == 0) i2c_received = in_len;
+  return rc;
+}
+
+Bytes rpc_i2c_fetch(int offset, int len) {
+  Bytes reply(1, 0);
+  if (offset < 0 || len < 0 || len > 255 || offset + len > i2c_received) {
+    reply[0] = ENODATA;
+    return reply;
+  }
+  reply.insert(reply.end(), i2c_buffer + offset, i2c_buffer + offset + len);
+  return reply;
+}
+
+Bytes rpc_i2c_scan(int bus) {
+  Bytes reply(1, 0);
+  for (int addr = 0x08; addr < 0x78; addr++) {
+    uint32_t start = millis();
+    int rc = i2c_run(bus, addr, i2c_buffer, 0, NULL, 0);
+    if (rc == 0) reply.push_back((uint8_t)addr);
+    /* Nobody there is quick.  Slow means a stuck bus: do not wait 112 times. */
+    if (rc == -EINVAL || rc == -EBUSY || millis() - start > 100) {
+      reply[0] = (uint8_t)-rc;
+      break;
+    }
+  }
+  i2c_filled = 0;
+  return reply;
 }
 
 int rpc_debug_hang() {
@@ -929,6 +1100,13 @@ void setup() {
   Bridge.provide_safe("pin_state",      rpc_pin_state);
   Bridge.provide_safe("get_stats",      rpc_get_stats);
   Bridge.provide_safe("debug_hang",     rpc_debug_hang);
+  Bridge.provide("i2c_open",     rpc_i2c_open);
+  Bridge.provide("i2c_close",    rpc_i2c_close);
+  Bridge.provide("i2c_transfer", rpc_i2c_transfer);
+  Bridge.provide("i2c_fill",     rpc_i2c_fill);
+  Bridge.provide("i2c_exchange", rpc_i2c_exchange);
+  Bridge.provide("i2c_fetch",    rpc_i2c_fetch);
+  Bridge.provide("i2c_scan",     rpc_i2c_scan);
 
   last_host_ms = millis();
   start_hardware_watchdog();
