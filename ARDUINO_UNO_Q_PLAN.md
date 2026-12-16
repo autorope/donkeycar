@@ -531,9 +531,14 @@ direction pays it.
   - [ ] **5.8.5** Quadrature encoders, so direction is measured rather than
         guessed from the throttle, in both modes. Needs a new sketch call and
         an encoder part. *Design needs Ed's sign-off first.*
-        *Verify:* `INTERRUPT`: with the data pin held high the count rises by the
-        pulses sent, and held low it falls by the same. `DEBOUNCED`: a
-        generated two-pin sequence with bounce counts exactly, both ways.
+        See the design below.
+        *Verify:* on the board, D7 to D8 as clock and D9 to D10 as data, two
+        hardware pulse trains a quarter cycle apart: both modes count exactly
+        two ticks per cycle, up going forwards and down going backwards, at
+        every rate the guide claims, and `DEBOUNCED` with bounce on both lines.
+        Rocking on one edge leaves the count within one tick. A second encoder
+        on the same two pins, swapped, counts the exact opposite. Repeated
+        after an MCU reset, and with a 30 Hz drive loop.
   - [x] **5.8.6** Make `enc/speed` honour
         `ODOM_SMOOTHING`. Both pose parts discard the odometer's smoothed
         velocity and work it out again from the last two distances, so the
@@ -575,6 +580,45 @@ direction pays it.
   - Only `UNOQ` pins offer it. `"DEBOUNCED"` with another provider's pin is
     an error at startup, not a silent fall-back to undebounced counting.
     (`ENCODER_DEBOUNCE_NS` exists but `GpioEncoder` ignores it.)
+
+  **Design for 5.8.5 (proposed; needs Ed's sign-off).**
+  - **Settings.** `ODOM_DATA_PIN = None` and `ODOM_DATA_PIN_2 = None`. Giving a
+    data pin makes that encoder quadrature, with `ODOM_PIN` as its clock.
+    `ENCODER_TYPE` stays `'GPIO'` and `ENCODER_MODE` picks the method, as for
+    single-channel encoders.
+  - **Which way is forwards.** If an encoder counts backwards, swap its two pin
+    names in `myconfig.py`; no rewiring. On a differential drive the right
+    encoder usually needs this, as `quadrature_encoder` notes.
+  - **Direction comes from the encoder only.** The part ignores the direction
+    `Tachometer` works out from the throttle. Otherwise the default
+    `TACHOMETER_MODE` (`FORWARD_REVERSE`) would flip the count in reverse a
+    second time.
+  - **`INTERRUPT`: both clock edges, not only the falling one.**
+    `quadrature_encoder` counts on the falling edge, reading the data pin. If
+    the car stops with the disc on that edge and shakes, every shake adds a
+    tick in the same direction: 500 shakes gave 500 false ticks in a
+    simulation, and none when both clock edges were used, because each shake
+    then counts one up and one down. It still needs only the clock's interrupt
+    line.
+  - **`DEBOUNCED`: the four-step table from `quadrature_encoder`'s `#else`
+    block,** run from 5.8.4's 100 us timer. It adds up the table's +1/-1 steps
+    rather than discarding a cycle that had a bad step. The two gave the same
+    count in every simulated bounce test.
+  - **Two ticks per cycle in both modes,** so `ENCODER_PPR` is twice the
+    encoder's rated cycles per turn whichever mode is used. `quadrature_encoder`
+    gives one.
+  - **Limits, to be measured.** `DEBOUNCED` simulated exact up to 2,400 cycles
+    per second on clean signals, well above the single-channel limit, because
+    it does not wait 1.5 ms for each level. Plan to claim about 1,000. Far above
+    the limit it can count *backwards* (a sampled wheel, as in films), so the
+    guide must say so. `INTERRUPT` must read the data pin within a quarter
+    cycle of the clock edge; at 20,000 cycles per second that is 12.5 us.
+  - **Sketch.** `watch_quadrature(clock, data, mode)`, mode 1 interrupt or 2
+    debounced. The signed count goes out in the existing `pin_edges` push,
+    under the clock pin, so the host needs no second registration. Changing the
+    mode of either pin stops the watching.
+  - **Part.** `UnoQQuadratureEncoder` in `parts/unoq.py`, an `AbstractEncoder`.
+    A data pin with another provider's pins is an error at startup.
 
   `arduino/mono_encoder/` and `arduino/quadrature_encoder/` are the models:
   - Both handle one or two encoders. They cannot run here as they are: they
