@@ -218,6 +218,60 @@ def test_refusals_from_the_batch_that_finds_a_reset_are_not_raised(writer, mcu):
     assert wait_until(lambda: mcu.values.get(2) == 300)
 
 
+@pytest.mark.parametrize("unanswered_pin", [2, 5, 8])
+def test_setup_after_a_reset_is_retried_until_the_mcu_answers(writer, mcu, unanswered_pin):
+    """
+    The MCU can be slow to answer just after a restart.  Giving up would leave
+    the pin refusing every write, and end the threaded part that drives it.
+    """
+    writer.RETRY_S = 0.01
+    writer.start_pin(2, pwm(2), 0)
+    writer.start_pin(5, pwm(5), 0)
+    writer.start_pin(8, [("pin_mode", (8, 0)), ("watch_edges", (8, 1))], None)
+    writer.write(2, 100)
+    writer.write(5, 200)
+    assert wait_until(lambda: mcu.values == {2: 100, 5: 200})
+    method = "watch_edges" if unanswered_pin == 8 else "pwm_set"
+    mcu.unanswered[method, unanswered_pin] = 3
+    mcu.calls.clear()
+    mcu.reset()
+    assert wait_until(lambda: mcu.values == {2: 100, 5: 200} and 8 in mcu.watched)
+    assert mcu.unanswered[method, unanswered_pin] == 0
+    assert writer.resets_seen == 1
+    # no pin was written until all of them were set up
+    methods = [m for m, _ in list(mcu.calls)]
+    assert methods.index("pin_write_many") > methods.index("watch_edges") + (3 if unanswered_pin == 8 else 0)
+    writer.write(2, 101)
+    writer.write(5, 201)                # neither raises
+    assert wait_until(lambda: mcu.values == {2: 101, 5: 201})
+
+
+def test_a_second_reset_during_the_retries_sets_every_pin_up(writer, mcu):
+    writer.RETRY_S = 0.01
+    writer.start_pin(2, pwm(2), 0)
+    writer.start_pin(5, pwm(5), 0)
+    writer.write(2, 100)
+    writer.write(5, 200)
+    assert wait_until(lambda: mcu.values == {2: 100, 5: 200})
+    mcu.unanswered["pwm_set", 5] = 10**6
+    mcu.reset()
+    assert wait_until(lambda: 2 in mcu.started)
+    mcu.reset()                         # forgets pin 2 again
+    mcu.unanswered.clear()
+    assert wait_until(lambda: mcu.values == {2: 100, 5: 200})
+    writer.write(2, 101)                # does not raise
+    assert wait_until(lambda: mcu.values[2] == 101)
+
+
+def test_close_stops_the_thread_during_setup_retries(writer, mcu):
+    writer.start_pin(2, pwm(2), 0)
+    mcu.unanswered["pwm_set", 2] = 10**6
+    mcu.reset()
+    assert wait_until(lambda: writer.resets_seen == 1)
+    writer.close()
+    assert not writer._thread.is_alive()
+
+
 def test_a_failsafe_trip_resends_every_value(writer, mcu):
     writer.start_pin(2, pwm(2), 0)
     writer.write(2, 5898)

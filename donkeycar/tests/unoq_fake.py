@@ -153,6 +153,8 @@ class FakeMCU:
         self.started: Dict[int, str] = {}       # pin -> setup method
         self.values: Dict[int, int] = {}
         self.refuse: Dict[int, int] = {}        # pin -> errno for its writes
+        # setup calls that get no answer: (method, pin) -> how many times
+        self.unanswered: Dict[Tuple[str, int], int] = {}
         self.calls: List[Tuple[str, Tuple[Any, ...]]] = []
         self.lock = threading.Lock()
         self.modes: Dict[int, int] = {}         # pin -> last pin_mode
@@ -173,6 +175,9 @@ class FakeMCU:
             self.calls.append((method, params))
             if self.fail:
                 raise UnoQBridgeError(self.fail)
+            if params and isinstance(params[0], int) and self.unanswered.get((method, params[0])):
+                self.unanswered[method, params[0]] -= 1
+                raise UnoQBridgeError(f"Timed out calling {method!r}")
             if method == "keep_alive":
                 return [self.boot, self.trips]
             if method == "pin_mode":

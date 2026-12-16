@@ -409,7 +409,9 @@ def reset_shared_bridges() -> None:
 #
 # Replies start [boot, trips].  A new boot count means the MCU restarted and
 # forgot every pin: the writer replays each pin's setup calls and resends its
-# value.  A new trip count means the failsafe zeroed the PWM pins: the writer
+# value.  If one of those calls gets no answer, it tries again, and writes no
+# values until every pin is set up, so the throttle cannot run without the
+# steering.  A new trip count means the failsafe zeroed the PWM pins: the writer
 # resends.  A value the MCU refuses for a pin is logged at once and raised
 # from that pin's next write(), since the write that caused it has long
 # returned.  A call that fails outright (timeout, MCU restarting) is only
@@ -434,6 +436,7 @@ class _PinEntry:
     desired: Optional[int]    # None: an input, never written
     acked: Optional[int]      # None: the MCU's value is unknown, so resend
     error: Optional[UnoQPinError] = field(default=None)
+    needs_setup: bool = False   # the MCU restarted and forgot this pin
 
 
 class UnoQPinWriter:
@@ -546,6 +549,9 @@ class UnoQPinWriter:
                 while True:
                     if self._closing:
                         return
+                    needs_setup = any(e.needs_setup for e in self._pins.values())
+                    if needs_setup:
+                        break       # an earlier attempt failed
                     batch = [(pin, e.desired) for pin, e in self._pins.items()
                              if e.desired is not None and e.desired != e.acked]
                     idle_for = time.monotonic() - self._last_sent
@@ -553,7 +559,9 @@ class UnoQPinWriter:
                         break
                     self._cond.wait(self.KEEP_ALIVE_S - idle_for)
             try:
-                if batch:
+                if needs_setup:
+                    self._set_up_again()
+                elif batch:
                     self._send_batch(batch)
                 else:
                     self._send_keep_alive()
@@ -613,17 +621,10 @@ class UnoQPinWriter:
             self.resets_seen += 1
             self._boot, self._trips = boot, trips
             with self._cond:
-                pins = [(pin, e.setup) for pin, e in self._pins.items()]
-            for pin, setup in pins:
-                try:
-                    self._run_setup(pin, setup)
-                except UnoQPinError as e:
-                    logger.warning(str(e))
-                    with self._cond:
-                        entry = self._pins.get(pin)
-                        if entry is not None:
-                            entry.error = e
+                for entry in self._pins.values():
+                    entry.needs_setup = True
             self._forget_acked()
+            self._set_up_again()
             return True
         if trips != self._trips:
             logger.warning("UNO Q MCU stopped its PWM outputs after host "
@@ -632,6 +633,28 @@ class UnoQPinWriter:
             self._trips = trips
             self._forget_acked()
         return False
+
+    def _set_up_again(self) -> None:
+        """
+        Redo the setup of each pin the MCU forgot.  A pin it refuses gets the
+        error; a call with no answer leaves that pin and the rest for _run to
+        try again.
+        """
+        with self._cond:
+            pins = [(pin, e) for pin, e in self._pins.items() if e.needs_setup]
+        for pin, entry in pins:
+            try:
+                self._run_setup(pin, entry.setup)
+            except UnoQPinError as e:
+                logger.warning(str(e))
+                with self._cond:
+                    entry.error = e
+            except UnoQBridgeError as e:
+                self._call_failed(e)
+                return
+            with self._cond:
+                entry.needs_setup = False
+        self._call_succeeded()
 
     def _forget_acked(self) -> None:
         with self._cond:
