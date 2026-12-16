@@ -1075,6 +1075,13 @@ analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
   another pin call part way. The sketch now holds a lock round each pin call
   and round `loop()`'s pin work. Round trips are unchanged (median 6.4 ms),
   and a hung call still resets the MCU (after 496 ms).
+- **F17. RC input moved to `parts/controls/unoq.py`.** `main` replaced the
+  controller system (#1249), so `UnoQRcHatController` became `UnoQRCReceiver`,
+  an input controller like the MM1's. It reports the axes `steering`,
+  `throttle` and `switch`; the mode channel, `switch`, is bound to nothing by
+  default, as for `pigpio_rc`. `UNOQ_MAX_FORWARD`, `UNOQ_STOPPED_PWM` and
+  `UNOQ_MAX_REVERSE` now calibrate the receiver's throttle range; before, they
+  cancelled out. A lost signal centres the throttle.
 - **F14. Ed's servos hold position on signal loss.** After `kill -9` of the
   host, the sketch stopped the pulses within 0.5 s (verified with D7's
   pulses read on D8 through a jumper: high in 24 of 300 samples while

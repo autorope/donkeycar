@@ -342,7 +342,7 @@ class TestControlScaling(unittest.TestCase):
             steering_scale=0.8, throttle_scale=0.5, throttle_direction=-1.0)
 
     def test_rc_receivers_are_neither_flipped_nor_scaled(self):
-        for controller_type in ('MM1', 'pigpio_rc'):
+        for controller_type in ('MM1', 'pigpio_rc', 'UNOQ'):
             assert get_control_scaling(self.config(controller_type)) == (
                 ControlScaling(steering_scale=1.0, throttle_scale=1.0,
                                throttle_direction=1.0)), controller_type
@@ -380,7 +380,7 @@ class TestEveryOfferedControllerHasAMap(unittest.TestCase):
     """
 
     def test_the_options_were_found(self):
-        assert {'xbox', 'MM1', 'pigpio_rc', 'custom'} <= _offered_controller_types()
+        assert {'xbox', 'MM1', 'pigpio_rc', 'UNOQ', 'custom'} <= _offered_controller_types()
 
     def test_every_offered_type_can_be_built(self):
         known = set(CONTROLLER_TYPES) | set(RC_RECEIVER_TYPES)

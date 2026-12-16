@@ -157,7 +157,7 @@ JOYSTICK_DEVICE_FILE = "/dev/input/js0"
 # The type of controller being used.
 # Options: 'ps3', 'ps3sixad', 'ps3old', 'ps3pc', 'ps4', 'xbox', 'xbox-usb',
 #          'nimbus', 'wiiu', 'F710', 'rc3', 'MM1' (use for RC Hat),
-#          'pigpio_rc', 'custom'
+#          'pigpio_rc', 'UNOQ' (an RC receiver on an Arduino UNO Q), 'custom'
 # 'xbox' is an Xbox pad paired over Bluetooth, which squeezes both triggers
 # to stop the car; 'xbox-usb' is one on a USB cable, which reports different
 # codes for the right stick and the triggers.
@@ -502,7 +502,9 @@ MM1_SERIAL_PORT = '/dev/ttyAMA0'
 # Drive the servo and ESC with DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE".
 #
 # CONTROLLER_TYPE = "UNOQ" reads an RC receiver: the MCU times its pulses on
-# the pins below.  Pulse widths are in microseconds, as for the MM1.
+# the pins below.  Pulse widths are in microseconds, as for the MM1.  The mode
+# channel is reported as the axis 'switch', which does nothing unless
+# CONTROLLER_BEHAVIOR_MAP uses it.
 UNOQ_BRIDGE_ADDRESS = 'unix:///var/run/arduino-router.sock'
 UNOQ_RC_STEERING_PIN = "UNOQ.D3"   # receiver steering channel
 UNOQ_RC_THROTTLE_PIN = "UNOQ.D4"   # receiver throttle channel

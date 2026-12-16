@@ -731,6 +731,20 @@ def add_user_controller(V, cfg, use_joystick, input_image='ui/image_array'):
             port=RealSerialPort(cfg.MM1_SERIAL_PORT),
             steering_mid=cfg.MM1_STEERING_MID,
             show_steering=cfg.MM1_SHOW_STEERING_VALUE)
+    elif controller_type == 'UNOQ':
+        # getattr: only cfg_complete.py has these settings
+        from donkeycar.parts.controls import UnoQRCReceiver
+        from donkeycar.parts.unoq_bridge import DEFAULT_ADDRESS
+        controller = UnoQRCReceiver(
+            steering_pin=getattr(cfg, 'UNOQ_RC_STEERING_PIN', 'UNOQ.D3'),
+            throttle_pin=getattr(cfg, 'UNOQ_RC_THROTTLE_PIN', 'UNOQ.D4'),
+            mode_pin=getattr(cfg, 'UNOQ_RC_MODE_PIN', 'UNOQ.D6'),
+            address=getattr(cfg, 'UNOQ_BRIDGE_ADDRESS', DEFAULT_ADDRESS),
+            max_forward=getattr(cfg, 'UNOQ_MAX_FORWARD', 2000),
+            stopped=getattr(cfg, 'UNOQ_STOPPED_PWM', 1500),
+            max_reverse=getattr(cfg, 'UNOQ_MAX_REVERSE', 1000),
+            show_steering=getattr(cfg, 'UNOQ_SHOW_STEERING_VALUE', False),
+            poll_mcu=getattr(cfg, 'UNOQ_RC_POLL', False))
     elif cfg.USE_NETWORKED_JS:
         #
         # A controller on another machine.  It is an input controller like

@@ -535,7 +535,9 @@ USE_JOYSTICK_AS_DEFAULT = False
 # CONTROLLER_TYPE = "UNOQ"
 # UNOQ_RC_STEERING_PIN = "UNOQ.D3"
 # UNOQ_RC_THROTTLE_PIN = "UNOQ.D4"
-# UNOQ_RC_MODE_PIN = "UNOQ.D6"     # or None
+# UNOQ_RC_MODE_PIN = "UNOQ.D6"     # or None.  Reported as the axis "switch",
+#                                  # which does nothing unless you bind it in
+#                                  # CONTROLLER_BEHAVIOR_MAP
 
 # --- autopilot: train off-board, run a .tflite here ---
 DEFAULT_MODEL_TYPE = "tflite_linear"
