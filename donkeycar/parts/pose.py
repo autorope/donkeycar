@@ -1,27 +1,29 @@
 import logging
 import time
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
 
 from donkeycar.utils import is_number_type
 from donkeycar.parts.kinematics import NormalizeSteeringAngle, UnnormalizeSteeringAngle, TwoWheelSteeringThrottle
 from donkeycar.parts.kinematics import Unicycle, InverseUnicycle, UnicycleUnnormalizeAngularVelocity
 from donkeycar.parts.kinematics import Bicycle, InverseBicycle, BicycleUnnormalizeAngularVelocity
 from donkeycar.parts.kinematics import differential_steering
-from donkeycar.parts.tachometer import GpioEncoder, MockEncoder, Tachometer, gpio_encoder
+from donkeycar.parts.tachometer import AbstractEncoder, MockEncoder, Tachometer, gpio_encoder
 
 logger = logging.getLogger(__name__)
 
 
-def configured_gpio_encoder(cfg: Any, pin_id: str) -> GpioEncoder:
+def configured_gpio_encoder(cfg: Any, pin_id: str, data_pin_id: Optional[str]) -> AbstractEncoder:
     """
-    An encoder on pin_id with the ENCODER_* settings.  A configuration made
-    before ENCODER_MODE or ENCODER_PULL existed gets their defaults.
+    An encoder on pin_id with the ENCODER_* settings, quadrature if it has a
+    data pin.  A configuration made before ENCODER_MODE or ENCODER_PULL
+    existed gets their defaults.
     """
     return gpio_encoder(pin_id,
                         mode=getattr(cfg, "ENCODER_MODE", "INTERRUPT"),
                         pull=getattr(cfg, "ENCODER_PULL", "NONE"),
                         debounce_ns=cfg.ENCODER_DEBOUNCE_NS,
-                        debug=cfg.ODOM_DEBUG)
+                        debug=cfg.ODOM_DEBUG,
+                        data_pin_id=data_pin_id)
 
 
 class UnicycleDistance:
@@ -58,7 +60,7 @@ class BicyclePose:
         self.reading = (0, 0, 0, 0, 0, 0, 0, 0, None)
 
         if cfg.ENCODER_TYPE == "GPIO":
-            self.encoder = configured_gpio_encoder(cfg, cfg.ODOM_PIN)
+            self.encoder = configured_gpio_encoder(cfg, cfg.ODOM_PIN, getattr(cfg, "ODOM_DATA_PIN", None))
         elif cfg.ENCODER_TYPE == "arduino":
             self.encoder = SerialEncoder(serial_port=SerialPort(cfg.ODOM_SERIAL, cfg.ODOM_SERIAL_BAUDRATE), debug=cfg.ODOM_DEBUG)
         elif cfg.ENCODER_TYPE.upper() == "MOCK":
@@ -171,8 +173,8 @@ class UnicyclePose:
 
         if cfg.ENCODER_TYPE == "GPIO":
             self.encoder = [
-                configured_gpio_encoder(cfg, cfg.ODOM_PIN),
-                configured_gpio_encoder(cfg, cfg.ODOM_PIN_2)
+                configured_gpio_encoder(cfg, cfg.ODOM_PIN, getattr(cfg, "ODOM_DATA_PIN", None)),
+                configured_gpio_encoder(cfg, cfg.ODOM_PIN_2, getattr(cfg, "ODOM_DATA_PIN_2", None))
             ]
         elif cfg.ENCODER_TYPE == "arduino":
             serial_encoder = SerialEncoder(serial_port=SerialPort(cfg.ODOM_SERIAL, cfg.ODOM_SERIAL_BAUDRATE), debug=cfg.ODOM_DEBUG)

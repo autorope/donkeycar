@@ -13,7 +13,7 @@ on a real board; see `ARDUINO_UNO_Q_PLAN.md` for the work still outstanding.
 | Servo output | **Yes** — `DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE"` on `UNOQ` pins, driven by the board's own MCU. No PCA9685 needed. |
 | ESC output | The throttle signal is the same kind of pulse, measured correct, but **no ESC has been connected yet**. See "If the host goes silent" before you drive one. |
 | Other drive trains on header pins | **Yes** — any that take pin ids. `DC_TWO_WHEEL_L298N` held 30 Hz on six `UNOQ` pins (pin signals checked; no motors attached). |
-| Wheel encoders on header pins | **Yes** — one or two single-channel encoders, up to 20,000 pulses per second each, or up to 312 with debouncing for mechanical ones. Tested with generated pulses; **no real encoder has been connected yet**. See "Wheel encoders". |
+| Wheel encoders on header pins | **Yes** — one or two, single-channel or quadrature, with debouncing for mechanical ones. Tested with generated pulses; **no real encoder has been connected yet**. See "Wheel encoders". |
 | `donkey calibrate` | **Yes** — `--pwm-pin UNOQ.D2`. |
 | Driving from a browser | **Yes** — recording with a USB camera at 19.7 Hz (20 Hz target) and 29.4 Hz (30 Hz target). |
 | Driving from an RC transmitter | `CONTROLLER_TYPE = "UNOQ"` reads simulated receiver pulses to within 3 µs, but is **untested with a real receiver**. |
@@ -241,7 +241,7 @@ the linkage never pushes the wheels past their lock, which is what
 
 ### Wheel encoders
 
-One or two single-channel encoders can be read on any header pins, with the `unoq_pins` sketch on the MCU. The MCU counts the pulses and
+One or two wheel encoders can be read on any header pins, with the `unoq_pins` sketch on the MCU. The MCU counts the pulses and
 sends the counts to Linux every 10 ms.
 
 Wiring:
@@ -287,6 +287,30 @@ above its limit: it then stops counting, and the car seems to stand still. With
 `DEBOUNCED` needs the current `arduino/unoq_pins` sketch; flash it again if
 yours is older.
 
+**Quadrature encoders** have two signal wires and measure direction as well.
+Wire the second signal to another free header pin and add:
+
+```python
+ODOM_DATA_PIN = "UNOQ.D10"      # ODOM_PIN, above, is the clock
+ENCODER_PPR = 1200              # twice the rated cycles per turn (600 here)
+
+# Only for a second encoder; note the different ODOM_PIN_2:
+# ODOM_PIN_2 = "UNOQ.D9"
+# ODOM_DATA_PIN_2 = "UNOQ.D11"
+```
+
+- They give **two ticks per cycle** in both modes.
+- **If one counts backwards, swap its two pin names**; no rewiring. On a
+  differential drive the right-hand one usually needs it.
+- `TACHOMETER_MODE` does not affect them.
+- `"INTERRUPT"` is good for 10,000 cycles per second. Only the clock pins need
+  an interrupt line of their own.
+- `"DEBOUNCED"` is good for 1,000 cycles per second, more than for a
+  single-channel encoder. Far above that it loses count, and can even count
+  *backwards*.
+- To check one, use the command below with `--data-pin UNOQ.D10`, and turn the
+  wheel both ways: the number should go up, then down.
+
 Move any recordings made without odometry out of `data/` first: one tub cannot
 hold both kinds.
 
@@ -312,7 +336,8 @@ drove a steering and a throttle pin:
   speed, and single readings can be zero or double it. At 300 ticks per
   second, 5 brought that down to 8%, 10 to 4.5% and 20 to 2%. Readings are
   10 ms apart, so a larger number also lags further behind.
-- **Direction is guessed** from the throttle (`TACHOMETER_MODE`).
+- **Direction is guessed** from the throttle (`TACHOMETER_MODE`), unless the
+  encoder is quadrature.
 - **Bounces are counted.** A mechanical encoder will over-count; use
   `DEBOUNCED` for one.
 

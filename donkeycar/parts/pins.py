@@ -1040,7 +1040,7 @@ _UNOQ_OUTPUT_LOW = 1
 _UNOQ_INPUT_PULLUP = 2
 _UNOQ_INPUT_PULLDOWN = 3
 _UNOQ_OUTPUT_HIGH = 4
-_UNOQ_PULL_MODE = {PinPull.PULL_NONE: _UNOQ_INPUT, PinPull.PULL_UP: _UNOQ_INPUT_PULLUP,
+UNOQ_PULL_MODE = {PinPull.PULL_NONE: _UNOQ_INPUT, PinPull.PULL_UP: _UNOQ_INPUT_PULLUP,
                    PinPull.PULL_DOWN: _UNOQ_INPUT_PULLDOWN}
 
 # Header pins that share an STM32 EXTI line, so only one of each pair can
@@ -1397,7 +1397,7 @@ class InputPinUnoQ(InputPin):
                  whose board pull-ups beat it; checked before bridge traffic
         """
         super().__init__()
-        if pull not in _UNOQ_PULL_MODE:
+        if pull not in UNOQ_PULL_MODE:
             raise ValueError(f"InputPin {pin.value!r}: unknown pull {pull!r}")
         if pull == PinPull.PULL_DOWN and pin.board_pullup:
             raise ValueError(f"InputPin {pin.value!r} cannot use PULL_DOWN: it has a pull-up on the board "
@@ -1430,7 +1430,7 @@ class InputPinUnoQ(InputPin):
                                                  shared_pin_writer)
         if self._writer is None:
             self._writer = shared_pin_writer()
-        setup = [("pin_mode", (self.pin_number, _UNOQ_PULL_MODE[self.pull]))]
+        setup = [("pin_mode", (self.pin_number, UNOQ_PULL_MODE[self.pull]))]
         if on_input is not None:
             if self._listener is None:
                 self._listener = shared_edge_listener()

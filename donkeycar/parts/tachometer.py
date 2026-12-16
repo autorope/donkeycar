@@ -2,11 +2,11 @@ from abc import (ABC, abstractmethod)
 import logging
 import threading
 import time
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 from donkeycar.utils import is_number_type
 from donkeycar.parts.serial_port import SerialPort
-from donkeycar.parts.pins import InputPin, PinEdge, PinPull, input_pin_by_id
+from donkeycar.parts.pins import InputPin, PinEdge, PinProvider, PinPull, input_pin_by_id
 
 
 logger = logging.getLogger("donkeycar.parts.tachometer")
@@ -370,9 +370,9 @@ class GpioEncoder(AbstractEncoder):
 
 
 def gpio_encoder(pin_id: str, mode: str = "INTERRUPT", pull: str = "NONE", debounce_ns: int = 0,
-                 debug: bool = False) -> GpioEncoder:
+                 debug: bool = False, data_pin_id: Optional[str] = None) -> AbstractEncoder:
     """
-    Make a single-channel encoder on a pin, as configured in myconfig.py.
+    Make an encoder on header pins, as configured in myconfig.py.
     :param pin_id: pin specifier string, like "RPI_GPIO.BOARD.13" (ODOM_PIN)
     :param mode: ENCODER_MODE; "INTERRUPT" counts one tick per pulse;
                  "DEBOUNCED" ignores contact bounce and counts both edges,
@@ -380,8 +380,12 @@ def gpio_encoder(pin_id: str, mode: str = "INTERRUPT", pull: str = "NONE", debou
     :param pull: ENCODER_PULL; "NONE", "UP" or "DOWN"
     :param debounce_ns: ENCODER_DEBOUNCE_NS, which GpioEncoder ignores
     :param debug: True to output extra logging
+    :param data_pin_id: ODOM_DATA_PIN; the second pin of a quadrature encoder,
+                        whose clock is then pin_id, or None for a
+                        single-channel encoder.  Quadrature gives two ticks
+                        per cycle in both modes, on UNOQ pins only
     :except: ValueError for an unknown mode or pull, or a pin that cannot
-             debounce
+             debounce or do quadrature
     """
     edges: Dict[str, int] = {"INTERRUPT": PinEdge.RISING, "DEBOUNCED": PinEdge.BOTH}
     pulls: Dict[str, int] = {"NONE": PinPull.PULL_NONE, "UP": PinPull.PULL_UP, "DOWN": PinPull.PULL_DOWN}
@@ -389,6 +393,14 @@ def gpio_encoder(pin_id: str, mode: str = "INTERRUPT", pull: str = "NONE", debou
         raise ValueError(f"ENCODER_MODE is {mode!r}; it must be one of {', '.join(edges)}")
     if pull not in pulls:
         raise ValueError(f"ENCODER_PULL is {pull!r}; it must be one of {', '.join(pulls)}")
+    if data_pin_id is not None:
+        for each in (pin_id, data_pin_id):
+            if not each.startswith(f"{PinProvider.UNOQ}."):
+                raise ValueError(f"ODOM_DATA_PIN: a quadrature encoder needs {PinProvider.UNOQ} pins, not {each!r}")
+        from donkeycar.parts.pins import UnoQInputPin
+        from donkeycar.parts.unoq import UnoQQuadratureEncoder
+        return UnoQQuadratureEncoder(UnoQInputPin.of(pin_id), UnoQInputPin.of(data_pin_id), pulls[pull],
+                                     debounce=mode == "DEBOUNCED")
     try:
         pin = input_pin_by_id(pin_id, pulls[pull], debounce=mode == "DEBOUNCED")
     except ValueError as e:
@@ -651,6 +663,8 @@ if __name__ == "__main__":
                         help="Serial encoder index (0 based) if more than one encoder")
     parser.add_argument("-p", "--pin", type=str, default=None,
                         help="pin specifier for encoder InputPin, like 'RPI_GPIO.BCM.22'")  # noqa
+    parser.add_argument("-dp", "--data-pin", type=str, default=None,
+                        help="data pin of a quadrature encoder whose clock is --pin, as ODOM_DATA_PIN in myconfig.py")
     parser.add_argument("-em", "--encoder-mode", type=str, default="INTERRUPT", choices=["INTERRUPT", "DEBOUNCED"],
                         help="how to count pulses on --pin, as ENCODER_MODE in myconfig.py")
     parser.add_argument("-pu", "--pull", type=str, default="NONE", choices=["NONE", "UP", "DOWN"],
@@ -722,7 +736,8 @@ if __name__ == "__main__":
                 debug=args.debug)
         if args.pin is not None:
             tachometer = Tachometer(
-                encoder=gpio_encoder(args.pin, args.encoder_mode, args.pull, args.debounce_ns, args.debug),
+                encoder=gpio_encoder(args.pin, args.encoder_mode, args.pull, args.debounce_ns, args.debug,
+                                     args.data_pin),
                 ticks_per_revolution=args.pulses_per_revolution, 
                 direction_mode=args.direction_mode,
                 debug=args.debug)

@@ -536,7 +536,8 @@ ENCODER_TYPE = 'GPIO'           # What kind of encoder? GPIO|arduino.
                                 #   'arduino/quadrature_encoder/quadrature_encoder.ino' for Arduino sketches that implement both a
                                 #   continuous and on demand protocol for sending readings from the microcontroller to the host.
 ENCODER_PPR = 20                # encoder's ticks per revolution of encoder shaft.  This depends on ENCODER_MODE: a wheel
-                                # with 20 slots gives 20 in "INTERRUPT" mode, but 40 in "DEBOUNCED" mode.
+                                # with 20 slots gives 20 in "INTERRUPT" mode, but 40 in "DEBOUNCED" mode.  A quadrature encoder
+                                # (ODOM_DATA_PIN) gives twice its rated cycles per turn in both.
 ENCODER_MODE = "INTERRUPT"      # how pulses are counted when ENCODER_TYPE is 'GPIO': "INTERRUPT" or "DEBOUNCED".
                                 # - "INTERRUPT" counts one tick per pulse, as fast as they come.  It suits clean signals, such as
                                 #   high-resolution optical and Hall encoders.
@@ -571,6 +572,11 @@ ODOM_SERIAL_BAUDRATE = 115200   # baud rate for serial port encoder
 ODOM_PIN = "RPI_GPIO.BOARD.13"  # if using ENCODER_TYPE=GPIO, specifier of the pin to use as input.
                                 # The DC_TWO_WHEEL and DC_TWO_WHEEL_L298N defaults also use pin 13; change one if you use both.
 ODOM_PIN_2 = "RPI_GPIO.BOARD.29" # pin specifier for second encoder in differential drivetrains
+ODOM_DATA_PIN = None            # for a quadrature (two-channel) encoder, the pin of its data channel; ODOM_PIN is then its clock.
+                                # Only an Arduino UNO Q's pins ("UNOQ.D10") have this.  The encoder then measures direction itself,
+                                # whatever TACHOMETER_MODE says, and gives two ticks per cycle, so set ENCODER_PPR to twice its
+                                # rated cycles per turn.  If it counts backwards, swap its two pins here.
+ODOM_DATA_PIN_2 = None          # the same for the second encoder; on a differential drive it usually needs its pins swapped
 ODOM_SMOOTHING = 1              # number of odometer readings to use when calculating velocity ('enc/speed').
                                 # Readings are about 10 ms apart; more of them give a steadier speed that lags further behind.
 ODOM_DEBUG = False              # Write out values on vel and distance as it runs

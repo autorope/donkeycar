@@ -36,6 +36,7 @@ class FakeMCU:
         self.modes: Dict[int, int] = {}         # pin -> last pin_mode
         self.levels: Dict[int, int] = {}        # pin -> level an input reads
         self.watched: Dict[int, int] = {}       # pin -> edge, +4 debounced
+        self.quad_data: Dict[int, int] = {}     # quadrature clock -> data pin
         self.old_sketch = False                 # True: no watch_debounced
         self.handlers: Dict[str, Callable[..., Any]] = {}
 
@@ -70,7 +71,7 @@ class FakeMCU:
                 pin, edge = params
                 if self.modes.get(pin) not in (0, 2, 3):
                     return EPERM
-                if 0 < self.watched.get(EXTI_PARTNER.get(pin, -1), 0) <= 4:
+                if self._line_taken(pin):
                     return EBUSY
                 self.watched[pin] = edge
                 return 0
@@ -79,6 +80,15 @@ class FakeMCU:
                 if self.modes.get(pin) not in (0, 2, 3):
                     return EPERM
                 self.watched[pin] = edge + 4        # takes no EXTI line
+                return 0
+            if method == "watch_quadrature" and not self.old_sketch:
+                clock, data, mode = params
+                if any(self.modes.get(p) not in (0, 2, 3) for p in (clock, data)):
+                    return EPERM
+                if mode == 1 and self._line_taken(clock):
+                    return EBUSY
+                self.watched[clock] = mode + 7
+                self.quad_data[clock] = data
                 return 0
             if method == "unwatch_edges":
                 self.watched.pop(params[0], None)
@@ -98,6 +108,10 @@ class FakeMCU:
                         self.values[pin] = value
                 return reply
             raise UnoQBridgeError(f"Remote error from {method!r}: [2, 'method {method} not available']")
+
+    def _line_taken(self, pin: int) -> bool:
+        """Whether the pin's EXTI partner uses their interrupt line."""
+        return self.watched.get(EXTI_PARTNER.get(pin, -1), 0) in (1, 2, 3, 4, 8)
 
     def provide(self, method: str, handler: Callable[..., Any]) -> None:
         self.handlers[method] = handler

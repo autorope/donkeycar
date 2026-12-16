@@ -528,9 +528,9 @@ direction pays it.
         Sampling ran at 10,000 per second. Bridge round trips did not change
         (median 6.4 ms, p95 about 8). RC widths did, slightly: 3 us shorter on
         average, and a standard deviation of 2 us rather than 1.)
-  - [ ] **5.8.5** Quadrature encoders, so direction is measured rather than
+  - [x] **5.8.5** Quadrature encoders, so direction is measured rather than
         guessed from the throttle, in both modes. Needs a new sketch call and
-        an encoder part. *Design needs Ed's sign-off first.*
+        an encoder part.
         See the design below.
         *Verify:* on the board, D7 to D8 as clock and D9 to D10 as data, two
         hardware pulse trains a quarter cycle apart: both modes count exactly
@@ -539,6 +539,14 @@ direction pays it.
         Rocking on one edge leaves the count within one tick. A second encoder
         on the same two pins, swapped, counts the exact opposite. Repeated
         after an MCU reset, and with a 30 Hz drive loop.
+        (Done 2026-12-15. Counts were right to within the one clock edge where
+        the test stops, both ways, with the swapped encoder opposite:
+        `INTERRUPT` up to 15,625 cycles per second (at 20,000, under 0.1%
+        lost); `DEBOUNCED` up to 2,000 (2,500: 2% lost; 4,000: 75%; 6,250:
+        counts backwards). The guide claims 10,000 and 1,000. Bounce on both
+        lines: exact in both modes. 500 rocks on one clock edge: 0 ticks. Whole
+        drive loop at 29.7 Hz, throttle changing sign: exact, also after a
+        reset.)
   - [x] **5.8.6** Make `enc/speed` honour
         `ODOM_SMOOTHING`. Both pose parts discard the odometer's smoothed
         velocity and work it out again from the last two distances, so the
@@ -581,7 +589,7 @@ direction pays it.
     an error at startup, not a silent fall-back to undebounced counting.
     (`ENCODER_DEBOUNCE_NS` exists but `GpioEncoder` ignores it.)
 
-  **Design for 5.8.5 (proposed; needs Ed's sign-off).**
+  **Design for 5.8.5 (approved by Ed, 2026-12-15).**
   - **Settings.** `ODOM_DATA_PIN = None` and `ODOM_DATA_PIN_2 = None`. Giving a
     data pin makes that encoder quadrature, with `ODOM_PIN` as its clock.
     `ENCODER_TYPE` stays `'GPIO'` and `ENCODER_MODE` picks the method, as for

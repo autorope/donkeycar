@@ -87,6 +87,7 @@ def test_encoder_pull(unoq_cfg: Config, mcu: FakeMCU, pull: str, mode: int) -> N
 def test_a_config_without_the_new_settings_still_works(unoq_cfg: Config, mcu: FakeMCU) -> None:
     del unoq_cfg.ENCODER_PULL
     del unoq_cfg.ENCODER_MODE
+    del unoq_cfg.ODOM_DATA_PIN
     pose = BicyclePose(unoq_cfg)
     assert mcu.modes[8] == INPUT
     assert mcu.watched == {8: PinEdge.RISING}
@@ -186,3 +187,77 @@ def test_debounced_mode_is_refused_on_other_pins(cfg: Config, pin_id: str) -> No
     cfg.ODOM_PIN = pin_id
     with pytest.raises(ValueError, match="DEBOUNCED.*only UNOQ pins"):
         BicyclePose(cfg)
+
+
+#
+# ----- quadrature -----
+#
+@pytest.fixture
+def quad_cfg(unoq_cfg: Config) -> Config:
+    unoq_cfg.ODOM_PIN, unoq_cfg.ODOM_DATA_PIN = "UNOQ.D8", "UNOQ.D10"
+    unoq_cfg.ODOM_PIN_2, unoq_cfg.ODOM_DATA_PIN_2 = "UNOQ.D9", "UNOQ.D11"
+    return unoq_cfg
+
+
+def test_no_data_pin_by_default(cfg: Config) -> None:
+    assert cfg.ODOM_DATA_PIN is None
+    assert cfg.ODOM_DATA_PIN_2 is None
+
+
+@pytest.mark.parametrize("mode, code", [("INTERRUPT", 8), ("DEBOUNCED", 9)])
+def test_quadrature_setup(quad_cfg: Config, mcu: FakeMCU, mode: str, code: int) -> None:
+    quad_cfg.ENCODER_MODE = mode
+    quad_cfg.ENCODER_PULL = "UP"
+    pose = UnicyclePose(quad_cfg)
+    assert mcu.watched == {8: code, 9: code}
+    assert mcu.quad_data == {8: 10, 9: 11}
+    assert [mcu.modes[pin] for pin in (8, 9, 10, 11)] == [INPUT_PULLUP] * 4
+    pose.shutdown()
+    assert mcu.watched == {}
+    assert [mcu.modes[pin] for pin in (8, 9, 10, 11)] == [INPUT] * 4
+
+
+@pytest.mark.parametrize("throttle", [0.5, 0.0, -0.5])
+def test_quadrature_direction_ignores_the_throttle(quad_cfg: Config, mcu: FakeMCU, throttle: float) -> None:
+    """A car rolling back down a hill under forward throttle goes backwards."""
+    pose = BicyclePose(quad_cfg)
+    pose.run(throttle, 0.0)
+    mcu.push_edges(8, 3 * quad_cfg.ENCODER_PPR, 1)
+    mcu.push_edges(8, -4 * quad_cfg.ENCODER_PPR, 0)
+    turn = 2 * 3.14159 * quad_cfg.WHEEL_RADIUS
+    assert wait_until(lambda: pose.run(throttle, 0.0)[0] == pytest.approx(-turn, rel=1e-3))
+    pose.shutdown()
+
+
+def test_an_mcu_reset_sets_quadrature_up_again(quad_cfg: Config, mcu: FakeMCU) -> None:
+    pose = BicyclePose(quad_cfg)
+    mcu.reset()
+    assert wait_until(lambda: mcu.watched == {8: 8})
+    pose.shutdown()
+
+
+def test_quadrature_clock_whose_interrupt_line_is_taken(quad_cfg: Config, mcu: FakeMCU) -> None:
+    quad_cfg.ODOM_PIN_2 = "UNOQ.A0"                 # shares a line with D8
+    with pytest.raises(RuntimeError, match="UNOQ.A0.*UNOQ.D8.*interrupt line"):
+        UnicyclePose(quad_cfg)
+    quad_cfg.ENCODER_MODE = "DEBOUNCED"             # needs no interrupt line
+    mcu.reset()
+    UnicyclePose(quad_cfg).shutdown()
+
+
+@pytest.mark.parametrize("pins, message", [
+    (("RPI_GPIO.BOARD.13", "UNOQ.D10"), "UNOQ pins, not 'RPI_GPIO.BOARD.13'"),
+    (("UNOQ.D8", "PIGPIO.BCM.27"), "UNOQ pins, not 'PIGPIO.BCM.27'"),
+    (("UNOQ.D8", "UNOQ.D8"), "two different pins"),
+])
+def test_bad_quadrature_pins_are_refused(quad_cfg: Config, mcu: FakeMCU, pins: Any, message: str) -> None:
+    quad_cfg.ODOM_PIN, quad_cfg.ODOM_DATA_PIN = pins
+    with pytest.raises(ValueError, match=message):
+        BicyclePose(quad_cfg)
+    assert mcu.watched == {}
+
+
+def test_quadrature_with_an_old_sketch_says_to_flash_it(quad_cfg: Config, mcu: FakeMCU) -> None:
+    mcu.old_sketch = True
+    with pytest.raises(unoq_bridge.UnoQBridgeError, match="Flash arduino/unoq_pins"):
+        BicyclePose(quad_cfg)

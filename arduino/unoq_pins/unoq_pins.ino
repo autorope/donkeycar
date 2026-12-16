@@ -67,12 +67,26 @@
  *                                  agree (1.5 ms).  So each level must last
  *                                  1.6 ms: at most 312 pulses a second.  Uses
  *                                  no EXTI line, so any pins will do.
- *   unwatch_edges(pin)             stop either kind of watching, pushing any
+ *   watch_quadrature(clock, data, mode)
+ *                                  a two-channel encoder: count two ticks per
+ *                                  cycle, up when the data pin's signal lags
+ *                                  the clock's and down when it leads.  mode
+ *                                  1 uses the clock pin's interrupt (and so
+ *                                  its EXTI line), for clean signals; mode 2
+ *                                  samples both pins every 100 us and rides
+ *                                  out contact bounce, up to about 1000
+ *                                  cycles a second.  Pushed as pin_edges
+ *                                  under the clock pin, count negative when
+ *                                  going backwards.  Both pins must already
+ *                                  be inputs; giving either another use stops
+ *                                  the counting.
+ *   unwatch_edges(pin)             stop any kind of watching, pushing any
  *                                  edges still counted
  *   pin_state(pin)                 [mode, level or duty, hz, edge]; mode as
  *                                  for pin_mode, or 5 PWM, -1 never set up;
  *                                  edge as for watch_edges, 4 RC, 5..7 is
- *                                  watch_debounced's edge + 4, 0 none
+ *                                  watch_debounced's edge + 4, 8 and 9 are
+ *                                  watch_quadrature's mode + 7, 0 none
  *   get_stats()                    {boot, uptime_ms, calls, batches,
  *                                  pin_writes, trips, reset_flags, hang_ms,
  *                                  edges, edge_pushes, rc_pushes, samples}
@@ -142,20 +156,26 @@ struct PinState {
 /* EdgeWatch.edge values beyond the 1 rising, 2 falling, 3 both of watch_edges. */
 static const int EDGE_RC = 4;
 static const int EDGE_DEBOUNCED = 4;   /* added to 1..3: 5, 6, 7 */
+static const int EDGE_QUAD = 8;        /* quadrature clock, by interrupt */
+static const int EDGE_QUAD_SAMPLED = 9;   /* quadrature clock, sampled */
 
 /* One per header pin.  cb comes first: the interrupt handler gets a pointer
  * to it and casts back to the EdgeWatch. */
 struct EdgeWatch {
   struct gpio_callback cb;
   volatile int edge; /* 0 not watched, 1 rising, 2 falling, 3 both, 4 RC,
-                      * 5 rising, 6 falling, 7 both, debounced */
+                      * 5 rising, 6 falling, 7 both, debounced,
+                      * 8, 9 quadrature clock */
   int      n;        /* Arduino pin number */
-  atomic_t count;    /* edges since the last push */
+  atomic_t count;    /* edges since the last push; signed for quadrature */
   volatile uint32_t rc_rise;    /* RC: micros() at the last rising edge */
   volatile uint32_t rc_width;   /* RC: last valid pulse, us */
   volatile uint32_t rc_stamp;   /* RC: millis() when it was measured */
   uint16_t history;             /* debounced: last 16 samples, newest lowest */
   volatile int stable;          /* debounced: the level last accepted */
+  int      data;                /* quadrature: the data pin */
+  uint8_t  last;                /* quadrature, sampled: clock and data bits */
+  int      steps;               /* quadrature, sampled: not yet a tick */
 };
 
 struct GpioRef {
@@ -401,15 +421,44 @@ static int rc_width_of(int n) {
  * runs the bridge calls, which would leave gaps.  One kernel tick is 100 us.
  * The method is arduino/mono_encoder's: an accepted change is one old level
  * followed by 15 new ones. */
-static bool is_debounced(int n) { return watches[n].edge > EDGE_DEBOUNCED; }
+static bool is_debounced(int n) { return watches[n].edge > EDGE_DEBOUNCED && watches[n].edge < EDGE_QUAD; }
+static bool is_quadrature(int n) { return watches[n].edge >= EDGE_QUAD; }
+/* Read by the timer, so not by an interrupt. */
+static bool is_sampled(int n) { return is_debounced(n) || watches[n].edge == EDGE_QUAD_SAMPLED; }
+
+static int raw_level(int n) { return gpio_pin_get_raw(digital_specs[n].port, digital_specs[n].pin) == 1; }
+
+/* A quadrature clock edge, either way.  Forwards, (clock, data) goes 11, 01,
+ * 00, 10, so after a clock edge the two differ; backwards they agree.  Using
+ * both edges means a wheel shaking on one counts up and down, not always up. */
+static void on_quad_edge(const struct device *port, struct gpio_callback *cb, gpio_port_pins_t fired) {
+  ARG_UNUSED(port);
+  ARG_UNUSED(fired);
+  EdgeWatch *w = (EdgeWatch *)cb;
+  int clock = raw_level(w->n), data = raw_level(w->data);
+  atomic_add(&w->count, clock != data ? 1 : -1);
+}
+
+/* One 100 us sample of a quadrature pair.  The table, from
+ * arduino/quadrature_encoder, gives the direction of the step from the last
+ * (clock, data) to this one: a bounce steps there and back, adding nothing.
+ * Four steps are a cycle, so two make a tick. */
+static void sample_quadrature(EdgeWatch &w) {
+  static const int8_t STEP[] = {0,-1,1,0,1,0,0,-1,-1,0,0,1,0,1,-1,0};
+  w.last = (uint8_t)(((w.last & 3) << 2) | (raw_level(w.n) << 1) | raw_level(w.data));
+  w.steps += STEP[w.last];
+  if (w.steps >= 2)  { w.steps -= 2; atomic_inc(&w.count); }
+  if (w.steps <= -2) { w.steps += 2; atomic_dec(&w.count); }
+}
 
 static void on_sample(struct k_timer *timer) {
   ARG_UNUSED(timer);
   samples++;
   for (int n = 0; n < HEADER_PINS; n++) {
     EdgeWatch &w = watches[n];
-    if (w.edge <= EDGE_DEBOUNCED) continue;
-    int level = gpio_pin_get_raw(digital_specs[n].port, digital_specs[n].pin) == 1;
+    if (w.edge == EDGE_QUAD_SAMPLED) sample_quadrature(w);
+    if (!is_debounced(n)) continue;
+    int level = raw_level(n);
     w.history = (uint16_t)((w.history << 1) | level);
     if (w.history == (w.stable ? 0x8000u : 0x7FFFu)) {
       w.stable = !w.stable;
@@ -422,10 +471,10 @@ static void on_sample(struct k_timer *timer) {
 static struct k_timer sample_timer;
 static bool sampling = false;
 
-/* Run the timer only while a debounced pin needs it. */
+/* Run the timer only while a pin needs it. */
 static void update_sampling() {
   bool needed = false;
-  for (int n = 0; n < HEADER_PINS; n++) needed = needed || is_debounced(n);
+  for (int n = 0; n < HEADER_PINS; n++) needed = needed || is_sampled(n);
   if (needed && !sampling) {
     k_timer_init(&sample_timer, on_sample, NULL);
     k_timer_start(&sample_timer, K_TICKS(1), K_TICKS(1));
@@ -435,11 +484,12 @@ static void update_sampling() {
   sampling = needed;
 }
 
-/* Arm pin n's interrupt: edge 1..3 counts edges, 4 measures RC pulses.
+/* Arm pin n's interrupt: edge 1..3 counts edges, 4 measures RC pulses,
+ * EDGE_QUAD counts a quadrature clock (set .data first).
  * The pin must already be an input.  -EBUSY if its EXTI partner is armed. */
 static int arm(int n, int edge) {
   for (int k = 0; k < HEADER_PINS; k++) {
-    if (k != n && watches[k].edge != 0 && !is_debounced(k) &&
+    if (k != n && watches[k].edge != 0 && !is_sampled(k) &&
         digital_refs[k].pin == digital_refs[n].pin) return -EBUSY;
   }
   static const gpio_flags_t flags[] = {0, GPIO_INT_EDGE_RISING, GPIO_INT_EDGE_FALLING,
@@ -450,10 +500,11 @@ static int arm(int n, int edge) {
   atomic_set(&watches[n].count, 0);
   watches[n].rc_width = 0;
   watches[n].rc_stamp = 0;
-  gpio_init_callback(&watches[n].cb, edge == EDGE_RC ? on_rc_edge : on_edge, BIT(pin));
+  gpio_init_callback(&watches[n].cb, edge == EDGE_RC ? on_rc_edge : edge == EDGE_QUAD ? on_quad_edge : on_edge,
+                     BIT(pin));
   int rc = gpio_add_callback(port, &watches[n].cb);
   if (rc != 0) return rc;
-  rc = gpio_pin_interrupt_configure(port, pin, flags[edge]);
+  rc = gpio_pin_interrupt_configure(port, pin, edge == EDGE_QUAD ? GPIO_INT_EDGE_BOTH : flags[edge]);
   if (rc != 0) {
     gpio_remove_callback(port, &watches[n].cb);
     return rc;
@@ -464,7 +515,7 @@ static int arm(int n, int edge) {
 
 static void send_edges(int n, int count, int level) {
   Bridge.notify("pin_edges", n, count, level);
-  edges += count;
+  edges += abs(count);
   edge_pushes++;
 }
 
@@ -478,8 +529,8 @@ static void push_edges(int n) {
 
 static void unwatch(int n) {
   if (watches[n].edge == 0) return;
-  if (is_debounced(n)) {
-    int level = watches[n].stable;
+  if (is_sampled(n)) {
+    int level = is_debounced(n) ? watches[n].stable : raw_level(n);
     watches[n].edge = 0;
     update_sampling();
     int count = (int)atomic_set(&watches[n].count, 0);
@@ -492,6 +543,15 @@ static void unwatch(int n) {
   push_edges(n);
   for (int c = 0; c < 3; c++) {
     if (rc_pins[c] == n) rc_pins[c] = -1;   /* e.g. pin_mode on an RC pin */
+  }
+}
+
+/* Pin n is about to be given another use: stop watching it, and any encoder
+ * whose data pin it is. */
+static void release(int n) {
+  unwatch(n);
+  for (int k = 0; k < HEADER_PINS; k++) {
+    if (is_quadrature(k) && watches[k].data == n) unwatch(k);
   }
 }
 
@@ -515,7 +575,7 @@ int rpc_pin_mode(int n, int mode) {
   if (!valid_pin(n)) return -EINVAL;
   if (mode < MODE_INPUT || mode > MODE_OUTPUT_HIGH) return -EINVAL;
   if (mode == MODE_INPUT_PD && board_pullup(n)) return -EINVAL;
-  unwatch(n);
+  release(n);
   if (pins[n].mode == MODE_PWM) stop_pwm(n);
   int rc = configure_gpio(n, mode);
   if (rc != 0) return rc;
@@ -557,7 +617,7 @@ int rpc_pwm_set(int n, int hz, int duty) {
     if (pwm_specs[j].dev == pwm_specs[i].dev && pins[k].hz != (uint32_t)hz) return -EBUSY;
   }
 
-  unwatch(n);
+  release(n);
   bool was_pwm = pins[n].mode == MODE_PWM;
   if (!was_pwm) {
     int rc = route_pwm(n);
@@ -641,6 +701,24 @@ int rpc_watch_debounced(int n, int edge) {
   return 0;
 }
 
+int rpc_watch_quadrature(int clock, int data, int mode) {
+  host_seen();
+  if (!valid_pin(clock) || !valid_pin(data) || clock == data) return -EINVAL;
+  if (mode != 1 && mode != 2) return -EINVAL;
+  if (!is_input(clock) || !is_input(data)) return -EPERM;
+  unwatch(clock);
+  EdgeWatch &w = watches[clock];
+  w.data = data;
+  if (mode == 1) return arm(clock, EDGE_QUAD);
+  w.n = clock;
+  w.steps = 0;
+  w.last = (uint8_t)((raw_level(clock) << 1) | raw_level(data));
+  atomic_set(&w.count, 0);
+  w.edge = EDGE_QUAD_SAMPLED;   /* last: on_sample starts here */
+  update_sampling();
+  return 0;
+}
+
 int rpc_rc_attach(int st, int th, int mode) {
   host_seen();
   int want[3] = {st, th, mode};
@@ -655,7 +733,7 @@ int rpc_rc_attach(int st, int th, int mode) {
   for (int c = 0; c < 3; c++) {
     int n = want[c];
     if (n < 0) continue;
-    unwatch(n);
+    release(n);
     if (pins[n].mode == MODE_PWM) stop_pwm(n);
     int rc = configure_gpio(n, MODE_INPUT);
     if (rc == 0) {
@@ -814,6 +892,7 @@ void setup() {
   Bridge.provide_safe("pin_write_many", rpc_pin_write_many);
   Bridge.provide_safe("watch_edges",    rpc_watch_edges);
   Bridge.provide_safe("watch_debounced", rpc_watch_debounced);
+  Bridge.provide_safe("watch_quadrature", rpc_watch_quadrature);
   Bridge.provide_safe("unwatch_edges",  rpc_unwatch_edges);
   Bridge.provide_safe("rc_attach",      rpc_rc_attach);
   Bridge.provide_safe("rc_detach",      rpc_rc_detach);

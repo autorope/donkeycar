@@ -1,5 +1,5 @@
 """
-unoq.py - RC receiver input on the Arduino UNO Q.
+unoq.py - RC receiver and quadrature encoder input on the Arduino UNO Q.
 
 The UNO Q's Arduino header belongs to its STM32U585, so an RC receiver is
 read by the MCU.  The unoq_pins sketch (arduino/unoq_pins/) times each
@@ -7,6 +7,7 @@ receiver pulse in an interrupt, which a host a bridge round trip away could
 not do, and pushes the widths to Linux as `rc_input`.
 
     UnoQRcHatController   RC receiver  ->  user steering/throttle and mode
+    UnoQQuadratureEncoder two-channel wheel encoder, for parts/tachometer.py
 
 The servo and ESC are not driven from here: they are ordinary PWM pins, so a
 UNO Q car uses DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE" with pins such as
@@ -24,11 +25,15 @@ Config (see the unoq section of myconfig.py):
 from typing import Optional, Tuple
 import errno
 import logging
+import threading
 import time
 
 import donkeycar as dk
+from donkeycar.parts import unoq_bridge
+from donkeycar.parts.pins import UNOQ_PULL_MODE, InputPinUnoQ, PinPull, UnoQInputPin
+from donkeycar.parts.tachometer import AbstractEncoder
 from donkeycar.parts.unoq_bridge import (  # noqa: F401  (reset_shared_bridges re-exported)
-    DEFAULT_ADDRESS, UnoQBridge, UnoQBridgeError, UnoQPinError, UnoQPinWriter,
+    DEFAULT_ADDRESS, UnoQBridge, UnoQBridgeError, UnoQEdgeListener, UnoQPinError, UnoQPinWriter,
     reset_shared_bridges, shared_bridge, shared_pin_writer,
 )
 
@@ -229,3 +234,99 @@ class UnoQRcHatController:
                 logger.warning(f"Could not unregister rc_input: {e}")
         if self._own_writer:
             self.writer.close()
+
+
+class UnoQQuadratureEncoder(AbstractEncoder):
+    """
+    A two-channel encoder on UNO Q header pins, decoded by the unoq_pins
+    sketch: two ticks per cycle, up going forwards and down going backwards.
+    It measures the direction itself, so it ignores the one Tachometer works
+    out from the throttle.
+    """
+
+    def __init__(self, clock: UnoQInputPin, data: UnoQInputPin, pull: int = PinPull.PULL_NONE,
+                 debounce: bool = False, writer: Optional[UnoQPinWriter] = None,
+                 listener: Optional[UnoQEdgeListener] = None) -> None:
+        """
+        :param clock: pin of one channel; swap the two to reverse direction
+        :param data: pin of the other channel
+        :param pull: PinPull value, for both pins
+        :param debounce: False counts by the clock pin's interrupt; True
+                         samples both pins every 100 us, riding out contact
+                         bounce, up to about 1000 cycles a second
+        :param writer: pin writer to use; default the shared one
+        :param listener: where counts arrive; default the shared one
+        :except: ValueError if the pins are the same, or cannot have the pull
+        """
+        if clock == data:
+            raise ValueError(f"A quadrature encoder needs two different pins, not {clock.value!r} twice")
+        InputPinUnoQ(clock, pull)                   # these check the pull
+        InputPinUnoQ(data, pull)
+        self.clock = clock
+        self.data = data
+        self.pull = pull
+        self.debounce = debounce
+        self._writer = writer
+        self._listener = listener
+        self._ticks = 0
+        self._lock = threading.Lock()
+        self._started = False
+
+    def start_ticks(self) -> None:
+        """
+        :except: RuntimeError if the clock pin's interrupt line is taken;
+                 UnoQBridgeError if the router or the sketch does not answer,
+                 or the sketch is too old
+        """
+        if self._started:
+            return
+        if self._writer is None:
+            self._writer = unoq_bridge.shared_pin_writer()
+        if self._listener is None:
+            self._listener = unoq_bridge.shared_edge_listener()
+        mode = UNOQ_PULL_MODE[self.pull]
+        self._listener.register(self.clock.number, self._on_count)
+        try:
+            # kept by the writer, which repeats it after an MCU reset
+            self._writer.start_pin(self.clock.number, [
+                ("pin_mode", (self.clock.number, mode)),
+                ("pin_mode", (self.data.number, mode)),
+                ("watch_quadrature", (self.clock.number, self.data.number, 2 if self.debounce else 1)),
+            ], None)
+        except UnoQBridgeError as e:
+            self._listener.unregister(self.clock.number)
+            partner = self.clock.exti_partner
+            if isinstance(e, UnoQPinError) and e.code == -errno.EBUSY and partner is not None:
+                raise RuntimeError(f"Encoder clock pin {self.clock.value!r} cannot be used while {partner.value!r} "
+                                   f"watches edges: they share an interrupt line.") from e
+            if "watch_quadrature not available" in str(e):
+                raise UnoQBridgeError("The sketch on the MCU is too old for quadrature encoders.  "
+                                      "Flash arduino/unoq_pins/ again.") from e
+            raise
+        self._started = True
+        logger.info(f"Quadrature encoder on {self.clock.value!r} and {self.data.value!r} started.")
+
+    def _on_count(self, count: int, level: int) -> None:
+        with self._lock:
+            self._ticks += count
+
+    def stop_ticks(self) -> None:
+        if not self._started:
+            return
+        self._started = False
+        assert self._writer is not None and self._listener is not None
+        self._listener.unregister(self.clock.number)
+        release = UNOQ_PULL_MODE[PinPull.PULL_NONE]
+        try:
+            self._writer.stop_pin(self.clock.number, [("pin_mode", (self.clock.number, release)),
+                                                      ("pin_mode", (self.data.number, release))])
+        except UnoQBridgeError as e:
+            logger.warning(f"Quadrature encoder on {self.clock.value!r}: could not release its pins: {e}")
+        logger.info(f"Quadrature encoder on {self.clock.value!r} and {self.data.value!r} stopped.")
+
+    def poll_ticks(self, direction: int) -> None:
+        """Nothing to do: counts arrive by themselves, direction included."""
+
+    def get_ticks(self, encoder_index: int = 0) -> int:
+        with self._lock:
+            return self._ticks if encoder_index == 0 else 0
