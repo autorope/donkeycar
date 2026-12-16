@@ -92,6 +92,11 @@ class TestMapping(unittest.TestCase):
         assert half == 500
         assert max == 0
 
+    def test_equal_output_range(self):
+        assert map_range(0, -1, 1, 300, 300) == 300
+        assert map_range(-1, -1, 1, 300, 300) == 300
+        assert map_range(1, -1, 1, 300, 300) == 300
+
 
 class TestMapRangeFloat(unittest.TestCase):
 
@@ -127,6 +132,10 @@ class TestMapRangeFloat(unittest.TestCase):
         assert 0.0 == map_range_float(0, 0, 100, 0, 2.0)
         assert 1.0 == map_range_float(50, 0, 100, 0, 2.0)
         assert 2.0 == map_range_float(100, 0, 100, 0, 2.0)
+
+    def test_equal_output_range(self):
+        assert 1.5 == map_range_float(0, -1, 1, 1.5, 1.5)
+        assert 1.5 == map_range_float(1, -1, 1, 1.5, 1.5)
 
 
 class TestMergeDicts(unittest.TestCase):
