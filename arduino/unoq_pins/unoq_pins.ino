@@ -121,9 +121,11 @@
  *     setup, and the host must redo it.
  *
  * Each method's C function is named rpc_<method>, because Zephyr already
- * has a pwm_set().  All calls run inside loop() (Bridge.provide_safe), so
- * the handlers, the failsafe and the watchdog feed never race each other,
- * and a handler that hangs is a hung loop() that the watchdog catches.
+ * has a pwm_set().  The pin calls are registered with Bridge.provide_safe,
+ * which should run them in loop(), but the bridge's own thread takes most of
+ * them, and it can interrupt loop() at any point.  So every pin call, and
+ * loop()'s work on the pins, holds pin_mutex (PinLock).  A pin call that hangs
+ * then also stops loop(), which the watchdog catches.
  */
 #include <Arduino_RouterBridge.h>
 #include <errno.h>
@@ -187,6 +189,13 @@ struct PinctrlRef {
   const struct device *dev;
   uint32_t pinmux;      /* STM32_PINMUX(): port, line, mode */
   uint8_t  idx;         /* position in the device's "arduino" pinctrl state */
+};
+
+/* Held while its variable is in scope. */
+static struct k_mutex pin_mutex;
+struct PinLock {
+  PinLock()  { k_mutex_lock(&pin_mutex, K_FOREVER); }
+  ~PinLock() { k_mutex_unlock(&pin_mutex); }
 };
 
 struct PwmLimits {
@@ -571,6 +580,7 @@ static void host_seen() {
 /* ---------- bridge surface ---------- */
 
 int rpc_pin_mode(int n, int mode) {
+  PinLock lock;
   host_seen();
   if (!valid_pin(n)) return -EINVAL;
   if (mode < MODE_INPUT || mode > MODE_OUTPUT_HIGH) return -EINVAL;
@@ -587,6 +597,7 @@ int rpc_pin_mode(int n, int mode) {
 }
 
 int rpc_digital_write(int n, int level) {
+  PinLock lock;
   host_seen();
   if (!valid_pin(n)) return -EINVAL;
   if (!is_output(n)) return -EPERM;
@@ -595,12 +606,14 @@ int rpc_digital_write(int n, int level) {
 }
 
 int rpc_digital_read(int n) {
+  PinLock lock;
   host_seen();
   if (!valid_pin(n)) return -EINVAL;
   return gpio_pin_get_raw(digital_specs[n].port, digital_specs[n].pin);
 }
 
 int rpc_pwm_set(int n, int hz, int duty) {
+  PinLock lock;
   host_seen();
   if (!valid_pin(n)) return -EINVAL;
   int i = pwm_index(n);
@@ -633,6 +646,7 @@ int rpc_pwm_set(int n, int hz, int duty) {
 }
 
 int rpc_pwm_stop(int n) {
+  PinLock lock;
   host_seen();
   if (!valid_pin(n)) return -EINVAL;
   if (pwm_index(n) < 0) return -ENODEV;
@@ -641,6 +655,7 @@ int rpc_pwm_stop(int n) {
 }
 
 IntList rpc_pwm_limits(int n) {
+  PinLock lock;
   host_seen();
   IntList out;
   int i = pwm_index(n);
@@ -655,6 +670,7 @@ IntList rpc_pwm_limits(int n) {
 }
 
 IntList rpc_pin_write_many(IntList pv) {
+  PinLock lock;
   host_seen();
   batches++;
   IntList out;
@@ -677,6 +693,7 @@ IntList rpc_pin_write_many(IntList pv) {
 }
 
 int rpc_watch_edges(int n, int edge) {
+  PinLock lock;
   host_seen();
   if (!valid_pin(n)) return -EINVAL;
   if (edge < 1 || edge > 3) return -EINVAL;
@@ -686,6 +703,7 @@ int rpc_watch_edges(int n, int edge) {
 }
 
 int rpc_watch_debounced(int n, int edge) {
+  PinLock lock;
   host_seen();
   if (!valid_pin(n)) return -EINVAL;
   if (edge < 1 || edge > 3) return -EINVAL;
@@ -702,6 +720,7 @@ int rpc_watch_debounced(int n, int edge) {
 }
 
 int rpc_watch_quadrature(int clock, int data, int mode) {
+  PinLock lock;
   host_seen();
   if (!valid_pin(clock) || !valid_pin(data) || clock == data) return -EINVAL;
   if (mode != 1 && mode != 2) return -EINVAL;
@@ -720,6 +739,7 @@ int rpc_watch_quadrature(int clock, int data, int mode) {
 }
 
 int rpc_rc_attach(int st, int th, int mode) {
+  PinLock lock;
   host_seen();
   int want[3] = {st, th, mode};
   for (int c = 0; c < 3; c++) {
@@ -750,12 +770,14 @@ int rpc_rc_attach(int st, int th, int mode) {
 }
 
 int rpc_rc_detach() {
+  PinLock lock;
   host_seen();
   rc_detach();
   return 0;
 }
 
 String rpc_get_rc() {
+  PinLock lock;
   host_seen();
   uint32_t newest = 0;
   for (int c = 0; c < 3; c++) {
@@ -767,6 +789,7 @@ String rpc_get_rc() {
 }
 
 int rpc_unwatch_edges(int n) {
+  PinLock lock;
   host_seen();
   if (!valid_pin(n)) return -EINVAL;
   unwatch(n);
@@ -774,6 +797,7 @@ int rpc_unwatch_edges(int n) {
 }
 
 IntList rpc_keep_alive() {
+  PinLock lock;
   host_seen();
   IntList out;
   out.push_back(boot);
@@ -782,6 +806,7 @@ IntList rpc_keep_alive() {
 }
 
 IntList rpc_pin_state(int n) {
+  PinLock lock;
   host_seen();
   IntList out;
   if (!valid_pin(n)) {
@@ -796,6 +821,7 @@ IntList rpc_pin_state(int n) {
 }
 
 Stats rpc_get_stats() {
+  PinLock lock;
   host_seen();
   Stats s;
   s["boot"]        = boot;
@@ -814,6 +840,7 @@ Stats rpc_get_stats() {
 }
 
 int rpc_debug_hang() {
+  PinLock lock;
   host_seen();
   uint32_t start = millis();
   for (;;) {
@@ -876,6 +903,7 @@ static void check_host_silence() {
 /* ---------- main ---------- */
 
 void setup() {
+  k_mutex_init(&pin_mutex);
   for (int n = 0; n < HEADER_PINS; n++) {
     pins[n] = {MODE_NONE, 0, 0};
     watches[n].edge = 0;
@@ -907,6 +935,7 @@ void setup() {
 }
 
 void loop() {
+  PinLock lock;
   feed_hardware_watchdog();
   check_host_silence();
   if (millis() - last_edge_push_ms >= EDGE_PUSH_MS) {

@@ -280,7 +280,7 @@ None of these block Phases 0–1, but all block Phase 3:
   - [ ] **4.1.3** MPU6050 and MPU9250. Deferred unless someone has the sensor:
         see the design.
 
-  **Design for 4.1 (draft, awaiting Ed's approval).**
+  **Design for 4.1 (approved by Ed, 2026-12-15).**
   - **What is there now (checked 2026-12-15).** The PCA9685 on D20/D21 answers
     at 0x40 and 0x70 on `Wire`. (The earlier scan, in section 6, found it on
     `Wire2`, which is A4/A5.) `import board` fails on this board, but `busio`
@@ -1040,6 +1040,12 @@ analog pin type), I2C/SPI through the MCU (that is 4.1), and pulse-width
   jumper: toggling at 5 Hz gave all 30 edges, at 60 Hz (8.3 ms half
   periods) 348 of 360. Levels such as an H-bridge's direction pins are
   unaffected; a waveform belongs on a PWM pin.
+  **Correction (2026-12-15):** with the bridge library as installed, the bridge's
+  own thread also takes calls registered with `provide_safe`: 168 of 204 were
+  served there. It has the higher priority, so it can interrupt `loop()` or
+  another pin call part way. The sketch now holds a lock round each pin call
+  and round `loop()`'s pin work. Round trips are unchanged (median 6.4 ms),
+  and a hung call still resets the MCU (after 496 ms).
 - **F14. Ed's servos hold position on signal loss.** After `kill -9` of the
   host, the sketch stopped the pulses within 0.5 s (verified with D7's
   pulses read on D8 through a jumper: high in 24 of 300 samples while
