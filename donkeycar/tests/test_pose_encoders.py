@@ -110,3 +110,43 @@ def test_stopping_the_vehicle_stops_the_encoders(unoq_cfg: Config, mcu: FakeMCU,
     assert not pose.running
     time.sleep(0.05)
     assert not vehicle.parts[0]["thread"].is_alive()
+
+
+@pytest.mark.parametrize("two", [False, True])
+@pytest.mark.parametrize("smoothing", [1, 5])
+def test_speed_honours_odom_smoothing(unoq_cfg: Config, mcu: FakeMCU, two: bool, smoothing: int) -> None:
+    """Ticks arriving in every other reading: a steady speed, seen in lumps."""
+    unoq_cfg.ODOM_SMOOTHING = smoothing
+    unoq_cfg.TACHOMETER_MODE = unoq_cfg.FORWARD_ONLY
+    pose: Any = UnicyclePose(unoq_cfg) if two else BicyclePose(unoq_cfg)
+    encoders = pose.encoder if two else [pose.encoder]
+    pose.run(0.5, 0.0, timestamp=100.0)
+    speeds = []
+    for i in range(1, 41):
+        if i % 2 == 0:
+            for encoder in encoders:
+                encoder.counter += 6
+        speeds.append(pose.run(0.5, 0.0, timestamp=100.0 + i * 0.01)[1])
+    pose.shutdown()
+
+    metres_per_tick = 2 * 3.141592653589793 * unoq_cfg.WHEEL_RADIUS / unoq_cfg.ENCODER_PPR
+    true_speed = 3 * metres_per_tick / 0.01
+    settled = [speed / true_speed for speed in speeds[10:]]
+    if smoothing == 1:                              # as it always was
+        assert sorted({round(s, 3) for s in settled}) == [0.0, 2.0]
+    else:                                           # 2 or 3 lumps in 5 readings
+        assert sorted({round(s, 3) for s in settled}) == [0.8, 1.2]
+
+
+def test_smoothing_does_not_change_the_position(unoq_cfg: Config, mcu: FakeMCU) -> None:
+    ends = []
+    for smoothing in (1, 10):
+        unoq_cfg.ODOM_SMOOTHING = smoothing
+        pose: Any = BicyclePose(unoq_cfg)
+        for i in range(50):
+            pose.encoder.poll_ticks(1)
+            pose.encoder.counter += i % 4
+            reading = pose.run(0.5, 0.3, timestamp=100.0 + i * 0.01)
+        ends.append((reading[0],) + reading[2:5])
+        pose.shutdown()
+    assert ends[0] == ends[1]

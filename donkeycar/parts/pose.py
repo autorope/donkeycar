@@ -105,7 +105,10 @@ class BicyclePose:
                 revolutions, timestamp = self.tachometer.run(throttle, timestamp)
                 distance, velocity, timestamp = self.odometer.run(revolutions, timestamp)
                 steering_angle = self.steerer.run(steering)
-                self.reading = self.bicycle.run(distance, steering_angle, timestamp)
+                pose = self.bicycle.run(distance, steering_angle, timestamp)
+                # the odometer's velocity is smoothed over cfg.ODOM_SMOOTHING
+                # readings; the kinematics' own is not
+                self.reading = (pose[0], velocity) + pose[2:]
 
     def update(self):
         """
@@ -246,7 +249,10 @@ class UnicyclePose:
                 left_distance, left_velocity, left_timestamp = self.odometer[0].run(left_revolutions, left_timestamp)
                 right_distance, right_velocity, right_timestamp = self.odometer[1].run(right_revolutions, right_timestamp)
 
-                self.reading = self.unicycle.run(left_distance, right_distance, right_timestamp)
+                pose = self.unicycle.run(left_distance, right_distance, right_timestamp)
+                # the odometers' velocities are smoothed over
+                # cfg.ODOM_SMOOTHING readings; the kinematics' own is not
+                self.reading = (pose[0], (left_velocity + right_velocity) / 2) + pose[2:]
 
     def update(self):
         """

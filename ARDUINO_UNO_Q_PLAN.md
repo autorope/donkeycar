@@ -523,7 +523,7 @@ direction pays it.
         *Verify:* `INTERRUPT`: with the data pin held high the count rises by the
         pulses sent, and held low it falls by the same. `DEBOUNCED`: a
         generated two-pin sequence with bounce counts exactly, both ways.
-  - [ ] **5.8.6** (Proposed; needs Ed's go-ahead.) Make `enc/speed` honour
+  - [x] **5.8.6** Make `enc/speed` honour
         `ODOM_SMOOTHING`. Both pose parts discard the odometer's smoothed
         velocity and work it out again from the last two distances, so the
         setting does nothing, on any board. Measured at 300 ticks per second,
@@ -531,6 +531,10 @@ direction pays it.
         with 5, 4.9% with 10 and 2.3% with 20.
         *Verify:* unit tests for both pose parts, and on the board
         `enc/speed` varies by under 10% with a smoothing of 5.
+        (Done 2026-12-15. On the board at 300 ticks per second, one and two
+        encoders: 23% and 20% with a smoothing of 1, 7.6% and 8.0% with 5,
+        4.4% and 4.5% with 10. Position still uses the unsmoothed distances.
+        The `vel/*` outputs stay unsmoothed; nothing reads them.)
 
   **Design for 5.8.4 (approved by Ed, 2026-12-15).**
   - A setting, `ENCODER_MODE = "INTERRUPT"` (default) or `"DEBOUNCED"`. Named

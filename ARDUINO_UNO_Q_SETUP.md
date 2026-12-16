@@ -260,6 +260,7 @@ HAVE_ODOM = True
 ENCODER_TYPE = "GPIO"
 ODOM_PIN = "UNOQ.D8"            # the left wheel, if there are two
 ENCODER_PPR = 20                # pulses per wheel turn, e.g. slots in the disc
+ODOM_SMOOTHING = 5              # steadies enc/speed; see below
 ENCODER_PULL = "NONE"           # "UP" for an open-collector or open-drain output
 WHEEL_RADIUS = 0.0315           # metres; measure your own
 
@@ -289,9 +290,11 @@ drove a steering and a throttle pin:
 - **Distance is exact.** No tick was lost at any rate from 100 to 20,000 per
   second, on both encoders at once, nor after the MCU had reset. (Pulses that
   arrive *during* a reset, about half a second, are lost.)
-- **Speed is noisy.** `enc/speed` typically varies by 20-30% around the true
-  speed, and single readings can be zero or double it, because the counts
-  arrive in 10 ms batches. `ODOM_SMOOTHING` does not affect it.
+- **Speed needs smoothing.** The counts arrive in 10 ms batches, so with the
+  default `ODOM_SMOOTHING = 1`, `enc/speed` varies by 20-30% around the true
+  speed, and single readings can be zero or double it. At 300 ticks per
+  second, 5 brought that down to 8%, 10 to 4.5% and 20 to 2%. Readings are
+  10 ms apart, so a larger number also lags further behind.
 - **Direction is guessed** from the throttle (`TACHOMETER_MODE`).
 - **Signals are not debounced.** A mechanical encoder will over-count.
 

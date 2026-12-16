@@ -563,7 +563,8 @@ ODOM_SERIAL_BAUDRATE = 115200   # baud rate for serial port encoder
 ODOM_PIN = "RPI_GPIO.BOARD.13"  # if using ENCODER_TYPE=GPIO, specifier of the pin to use as input.
                                 # The DC_TWO_WHEEL and DC_TWO_WHEEL_L298N defaults also use pin 13; change one if you use both.
 ODOM_PIN_2 = "RPI_GPIO.BOARD.29" # pin specifier for second encoder in differential drivetrains
-ODOM_SMOOTHING = 1              # number of odometer readings to use when calculating velocity
+ODOM_SMOOTHING = 1              # number of odometer readings to use when calculating velocity ('enc/speed').
+                                # Readings are about 10 ms apart; more of them give a steadier speed that lags further behind.
 ODOM_DEBUG = False              # Write out values on vel and distance as it runs
 
 # LIDAR: Set to True if you have a LIDAR (RP or YD).
