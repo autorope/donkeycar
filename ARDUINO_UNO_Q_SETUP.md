@@ -13,7 +13,7 @@ on a real board; see `ARDUINO_UNO_Q_PLAN.md` for the work still outstanding.
 | Servo output | **Yes** — `DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE"` on `UNOQ` pins, driven by the board's own MCU. No PCA9685 needed. |
 | ESC output | The throttle signal is the same kind of pulse, measured correct, but **no ESC has been connected yet**. See "If the host goes silent" before you drive one. |
 | Other drive trains on header pins | **Yes** — any that take pin ids. `DC_TWO_WHEEL_L298N` held 30 Hz on six `UNOQ` pins (pin signals checked; no motors attached). |
-| Wheel encoders on header pins | **Yes** — one or two single-channel encoders, up to 20,000 ticks per second each. Tested with generated pulses; **no real encoder has been connected yet**. See "Wheel encoders". |
+| Wheel encoders on header pins | **Yes** — one or two single-channel encoders, up to 20,000 pulses per second each, or up to 312 with debouncing for mechanical ones. Tested with generated pulses; **no real encoder has been connected yet**. See "Wheel encoders". |
 | `donkey calibrate` | **Yes** — `--pwm-pin UNOQ.D2`. |
 | Driving from a browser | **Yes** — recording with a USB camera at 19.7 Hz (20 Hz target) and 29.4 Hz (30 Hz target). |
 | Driving from an RC transmitter | `CONTROLLER_TYPE = "UNOQ"` reads simulated receiver pulses to within 3 µs, but is **untested with a real receiver**. |
@@ -241,8 +241,7 @@ the linkage never pushes the wheels past their lock, which is what
 
 ### Wheel encoders
 
-One or two single-channel optical or Hall encoders can be read on any header
-pins, with the `unoq_pins` sketch on the MCU. The MCU counts the pulses and
+One or two single-channel encoders can be read on any header pins, with the `unoq_pins` sketch on the MCU. The MCU counts the pulses and
 sends the counts to Linux every 10 ms.
 
 Wiring:
@@ -251,7 +250,8 @@ Wiring:
   output is 3.3 V too. The header is 3.3 V logic.
 - Encoder ground to a header GND, and its signal to any free header pin.
 - With two encoders, do not use both pins of a pair that shares an interrupt
-  line (listed above). D8 and D10 are a good choice.
+  line (listed above). D8 and D10 are a good choice. (`DEBOUNCED` mode, below,
+  has no such limit.)
 
 In `myconfig.py`:
 
@@ -259,7 +259,9 @@ In `myconfig.py`:
 HAVE_ODOM = True
 ENCODER_TYPE = "GPIO"
 ODOM_PIN = "UNOQ.D8"            # the left wheel, if there are two
-ENCODER_PPR = 20                # pulses per wheel turn, e.g. slots in the disc
+ENCODER_MODE = "INTERRUPT"      # or "DEBOUNCED"; see below
+ENCODER_PPR = 20                # ticks per wheel turn: the slots in the disc,
+                                # or twice that in DEBOUNCED mode
 ODOM_SMOOTHING = 5              # steadies enc/speed; see below
 ENCODER_PULL = "NONE"           # "UP" for an open-collector or open-drain output
 WHEEL_RADIUS = 0.0315           # metres; measure your own
@@ -269,6 +271,21 @@ WHEEL_RADIUS = 0.0315           # metres; measure your own
 # ODOM_PIN_2 = "UNOQ.D10"       # the right wheel
 # AXLE_LENGTH = 0.15            # metres between the two wheels; measure
 ```
+
+Which `ENCODER_MODE`?
+
+| | Best for | Ticks from a 20-slot wheel | Fastest |
+|---|---|---|---|
+| `"INTERRUPT"` | clean signals: high-resolution optical and Hall encoders | 20 | 20,000 pulses per second |
+| `"DEBOUNCED"` | slow or noisy signals: mechanical encoders, and the slotted wheels on cheap yellow motors | 40 | 312 pulses (625 ticks) per second |
+
+`DEBOUNCED` samples the pin every 100 µs and counts a change once it has lasted
+1.5 ms, so bounces are ignored. It counts both edges of each pulse, which
+doubles the resolution: **set `ENCODER_PPR` to 40 for 20 slots.** Do not use it
+above its limit: it then stops counting, and the car seems to stand still. With
+20 slots on the wheel axle and 31.5 mm wheels the limit is about 3 m/s.
+`DEBOUNCED` needs the current `arduino/unoq_pins` sketch; flash it again if
+yours is older.
 
 Move any recordings made without odometry out of `data/` first: one tub cannot
 hold both kinds.
@@ -281,10 +298,10 @@ be close to 1 (it is in turns, with `-ppr` set to your pulses per turn):
 python -m donkeycar.parts.tachometer -p UNOQ.D8 -ppr 20 -r 10 -n 100
 ```
 
-That command uses no pull resistor. An encoder that needs
-`ENCODER_PULL = "UP"` will not count in it.
+Add `--pull UP` if your encoder needs `ENCODER_PULL = "UP"`. For `DEBOUNCED` mode
+add `--encoder-mode DEBOUNCED` and double `-ppr`.
 
-What to expect, measured with one and two encoders while a 30 Hz loop also
+What to expect in `INTERRUPT` mode, measured with one and two encoders while a 30 Hz loop also
 drove a steering and a throttle pin:
 
 - **Distance is exact.** No tick was lost at any rate from 100 to 20,000 per
@@ -296,7 +313,8 @@ drove a steering and a throttle pin:
   second, 5 brought that down to 8%, 10 to 4.5% and 20 to 2%. Readings are
   10 ms apart, so a larger number also lags further behind.
 - **Direction is guessed** from the throttle (`TACHOMETER_MODE`).
-- **Signals are not debounced.** A mechanical encoder will over-count.
+- **Bounces are counted.** A mechanical encoder will over-count; use
+  `DEBOUNCED` for one.
 
 ## Diagnostic sketches
 

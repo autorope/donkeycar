@@ -84,10 +84,12 @@ def test_encoder_pull(unoq_cfg: Config, mcu: FakeMCU, pull: str, mode: int) -> N
     pose.shutdown()
 
 
-def test_a_config_from_before_encoder_pull_still_works(unoq_cfg: Config, mcu: FakeMCU) -> None:
+def test_a_config_without_the_new_settings_still_works(unoq_cfg: Config, mcu: FakeMCU) -> None:
     del unoq_cfg.ENCODER_PULL
+    del unoq_cfg.ENCODER_MODE
     pose = BicyclePose(unoq_cfg)
     assert mcu.modes[8] == INPUT
+    assert mcu.watched == {8: PinEdge.RISING}
     pose.shutdown()
 
 
@@ -150,3 +152,37 @@ def test_smoothing_does_not_change_the_position(unoq_cfg: Config, mcu: FakeMCU) 
         ends.append((reading[0],) + reading[2:5])
         pose.shutdown()
     assert ends[0] == ends[1]
+
+
+@pytest.mark.parametrize("two", [False, True])
+def test_debounced_mode_counts_both_edges(unoq_cfg: Config, mcu: FakeMCU, two: bool) -> None:
+    unoq_cfg.ENCODER_MODE = "DEBOUNCED"
+    unoq_cfg.ENCODER_PPR = 40                       # 20 slots
+    pose: Any = UnicyclePose(unoq_cfg) if two else BicyclePose(unoq_cfg)
+    both = PinEdge.BOTH + 4
+    assert mcu.watched == ({8: both, 9: both} if two else {8: both})
+    pose.run(0.5, 0.0)
+    for pin in mcu.watched:
+        mcu.push_edges(pin, 40, 1)                  # one wheel turn
+    turn = 2 * 3.14159 * unoq_cfg.WHEEL_RADIUS
+    assert wait_until(lambda: pose.run(0.5, 0.0)[0] == pytest.approx(turn, rel=1e-3))
+    pose.shutdown()
+    assert mcu.watched == {}
+
+
+def test_interrupt_mode_is_the_default(cfg: Config) -> None:
+    assert cfg.ENCODER_MODE == "INTERRUPT"
+
+
+def test_an_unknown_mode_is_refused_with_the_choices(unoq_cfg: Config, mcu: FakeMCU) -> None:
+    unoq_cfg.ENCODER_MODE = "POLLED"
+    with pytest.raises(ValueError, match="ENCODER_MODE.*INTERRUPT.*DEBOUNCED"):
+        BicyclePose(unoq_cfg)
+
+
+@pytest.mark.parametrize("pin_id", ["RPI_GPIO.BOARD.13", "PIGPIO.BCM.27"])
+def test_debounced_mode_is_refused_on_other_pins(cfg: Config, pin_id: str) -> None:
+    cfg.ENCODER_MODE = "DEBOUNCED"
+    cfg.ODOM_PIN = pin_id
+    with pytest.raises(ValueError, match="DEBOUNCED.*only UNOQ pins"):
+        BicyclePose(cfg)

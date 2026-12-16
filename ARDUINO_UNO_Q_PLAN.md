@@ -511,12 +511,23 @@ direction pays it.
         held 29.3-29.8 Hz up to 20000.
         Speed: the 10 ms batches beat with the 10 ms poll, so `enc/speed` has
         a standard deviation of 17-34% of the true speed.)
-  - [ ] **5.8.4** Debounced counting for mechanical encoders (Ed, 2026-12-15:
+  - [x] **5.8.4** Debounced counting for mechanical encoders (Ed, 2026-12-15:
         offer it as an option). See the design below.
         *Verify:* on the board, D7 sends pulses with bursts of bounce added to
         both edges: `DEBOUNCED` counts exactly two ticks per pulse,
         `INTERRUPT` over-counts. Both at once on two pins; RC widths and
         bridge round trips no worse while it polls.
+        (Done 2026-12-15. The sketch gained `watch_debounced`. With 3 to 10
+        bounces on each edge, gaps of 5-300 us, `DEBOUNCED` counted exactly two
+        ticks per pulse on D8, D10 and both, while `INTERRUPT` counted every
+        bounce (7 to 21 times too many at 3 to 10). The whole drive loop, two
+        encoders: 1.5834 m for a true 1.5834 m, also after a watchdog reset;
+        `INTERRUPT` gave 17.4 m. Clean signals count in full up to 320 pulses
+        per second; at 333 about 5% of ticks are lost and at 350 nearly all, so
+        above the limit the car seems to stand still: documented.
+        Sampling ran at 10,000 per second. Bridge round trips did not change
+        (median 6.4 ms, p95 about 8). RC widths did, slightly: 3 us shorter on
+        average, and a standard deviation of 2 us rather than 1.)
   - [ ] **5.8.5** Quadrature encoders, so direction is measured rather than
         guessed from the throttle, in both modes. Needs a new sketch call and
         an encoder part. *Design needs Ed's sign-off first.*

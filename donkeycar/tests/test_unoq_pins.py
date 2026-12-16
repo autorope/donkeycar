@@ -12,7 +12,7 @@ from donkeycar.parts.pins import (  # noqa: E402
     input_pin_by_id, output_pin, output_pin_by_id, pwm_pin, pwm_pin_by_id,
 )
 from donkeycar.parts.unoq_bridge import (  # noqa: E402
-    UnoQEdgeListener, UnoQPinWriter,
+    UnoQBridgeError, UnoQEdgeListener, UnoQPinWriter,
 )
 
 from .unoq_fake import FakeMCU, wait_until  # noqa: E402
@@ -504,6 +504,30 @@ def test_an_mcu_reset_sets_the_input_and_its_edges_up_again(writer, listener, mc
 
 #
 # ----- an L298N motor on UNOQ pins -----
+
+
+def debounced_pin(name, writer, listener):
+    return InputPinUnoQ(UnoQInputPin[name], PinPull.PULL_NONE, writer, listener, debounce=True)
+
+
+def test_a_debounced_pin_does_not_need_its_interrupt_line(writer, listener, mcu):
+    in_pin("D8", writer, listener).start(on_input=lambda: None)
+    debounced_pin("A0", writer, listener).start(on_input=lambda: None, edge=PinEdge.BOTH)
+    assert mcu.watched == {8: PinEdge.RISING, 14: PinEdge.BOTH + 4}
+
+
+def test_an_mcu_reset_sets_debouncing_up_again(writer, listener, mcu):
+    debounced_pin("D8", writer, listener).start(on_input=lambda: None)
+    mcu.reset()
+    assert wait_until(lambda: mcu.watched == {8: PinEdge.RISING + 4})
+
+
+def test_debouncing_with_an_old_sketch_says_to_flash_it(writer, listener, mcu):
+    mcu.old_sketch = True
+    with pytest.raises(UnoQBridgeError, match="Flash arduino/unoq_pins"):
+        debounced_pin("D8", writer, listener).start(on_input=lambda: None)
+
+
 #
 def test_reversing_an_l298n_never_drives_both_directions(mcu):
     """

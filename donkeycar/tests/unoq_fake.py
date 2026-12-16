@@ -35,7 +35,8 @@ class FakeMCU:
         self.lock = threading.Lock()
         self.modes: Dict[int, int] = {}         # pin -> last pin_mode
         self.levels: Dict[int, int] = {}        # pin -> level an input reads
-        self.watched: Dict[int, int] = {}       # pin -> edge
+        self.watched: Dict[int, int] = {}       # pin -> edge, +4 debounced
+        self.old_sketch = False                 # True: no watch_debounced
         self.handlers: Dict[str, Callable[..., Any]] = {}
 
     def call(self, method: str, *params: Any, timeout: Optional[float] = None) -> Any:
@@ -69,9 +70,15 @@ class FakeMCU:
                 pin, edge = params
                 if self.modes.get(pin) not in (0, 2, 3):
                     return EPERM
-                if EXTI_PARTNER.get(pin) in self.watched:
+                if 0 < self.watched.get(EXTI_PARTNER.get(pin, -1), 0) <= 4:
                     return EBUSY
                 self.watched[pin] = edge
+                return 0
+            if method == "watch_debounced" and not self.old_sketch:
+                pin, edge = params
+                if self.modes.get(pin) not in (0, 2, 3):
+                    return EPERM
+                self.watched[pin] = edge + 4        # takes no EXTI line
                 return 0
             if method == "unwatch_edges":
                 self.watched.pop(params[0], None)
@@ -90,7 +97,7 @@ class FakeMCU:
                     else:
                         self.values[pin] = value
                 return reply
-            raise UnoQBridgeError(f"method not found: {method}")
+            raise UnoQBridgeError(f"Remote error from {method!r}: [2, 'method {method} not available']")
 
     def provide(self, method: str, handler: Callable[..., Any]) -> None:
         self.handlers[method] = handler

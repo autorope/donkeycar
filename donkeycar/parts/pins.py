@@ -304,11 +304,18 @@ def pwm_pin_by_id(pin_id: str, frequency_hz: int = 60) -> PwmPin:
     raise ValueError(f"Unknown pin provider {parts[0]}")
 
 
-def input_pin_by_id(pin_id: str, pull: int = PinPull.PULL_NONE) -> InputPin:
+def input_pin_by_id(pin_id: str, pull: int = PinPull.PULL_NONE, debounce: bool = False) -> InputPin:
     """
     Select a ttl input pin given a pin id.
+    :param pin_id: pin specifier string
+    :param pull: PinPull value
+    :param debounce: ignore contact bounce when watching for edges; only
+                     UNOQ pins can
+    :except: ValueError if debounce is asked of another pin provider
     """
     parts = pin_id.split(".")
+    if debounce and parts[0] != PinProvider.UNOQ:
+        raise ValueError(f"Pin {pin_id!r} cannot debounce: only {PinProvider.UNOQ} pins can")
     if parts[0] == PinProvider.PCA9685:
         raise RuntimeError("PinProvider.PCA9685 does not implement InputPin")
 
@@ -326,7 +333,7 @@ def input_pin_by_id(pin_id: str, pull: int = PinPull.PULL_NONE) -> InputPin:
         return input_pin(pin_provider, pin_number, pin_scheme=PinScheme.BCM, pull=pull)
 
     if parts[0] == PinProvider.UNOQ:
-        return InputPinUnoQ(UnoQInputPin.of(pin_id), pull)
+        return InputPinUnoQ(UnoQInputPin.of(pin_id), pull, debounce=debounce)
 
     raise ValueError(f"Unknown pin provider {parts[0]}")
 
@@ -1366,16 +1373,26 @@ class InputPinUnoQ(InputPin):
     are counted on the MCU and pushed every 10 ms, so on_input is called once
     per edge but up to ~20 ms late and in bursts: right for counting
     (encoders), wrong for timing pulses.
+
+    With debounce, the MCU samples the pin every 100 us instead of using an
+    interrupt, and counts an edge once the new level has lasted 1.5 ms.  That
+    suits slow or noisy signals, such as mechanical encoders: up to 312
+    pulses a second.  Much faster ones are not counted at all.
     """
     def __init__(self, pin: UnoQInputPin, pull: int = PinPull.PULL_NONE,
                  writer: Optional["UnoQPinWriter"] = None,
-                 listener: Optional["UnoQEdgeListener"] = None) -> None:
+                 listener: Optional["UnoQEdgeListener"] = None,
+                 debounce: bool = False) -> None:
         """
         :param pin: which header pin
         :param pull: PinPull value
         :param writer: pin writer whose connection to use, and which sets the
                        pin up again after an MCU reset; default the shared one
         :param listener: where edges arrive; default the shared one
+        :param debounce: ignore contact bounce when watching for edges.  Such
+                         a pin does not need its interrupt line, so its
+                         partner can watch edges too.  input() still reads
+                         the pin as it is.
         :except: ValueError for an unknown pull, or a pull-down on D20/D21,
                  whose board pull-ups beat it; checked before bridge traffic
         """
@@ -1388,6 +1405,7 @@ class InputPinUnoQ(InputPin):
         self.pin = pin
         self.pin_number = pin.number
         self.pull = pull
+        self.debounce = debounce
         self._writer = writer
         self._listener = listener
         self._on_input: Optional[Callable[[], Any]] = None
@@ -1408,7 +1426,8 @@ class InputPinUnoQ(InputPin):
             raise RuntimeError(f"Attempt to start InputPin {self.pin.value!r} that is already started.")
         if on_input is not None and edge not in (PinEdge.RISING, PinEdge.FALLING, PinEdge.BOTH):
             raise ValueError(f"InputPin {self.pin.value!r}: unknown edge {edge!r}")
-        from donkeycar.parts.unoq_bridge import UnoQPinError, shared_edge_listener, shared_pin_writer
+        from donkeycar.parts.unoq_bridge import (UnoQBridgeError, UnoQPinError, shared_edge_listener,
+                                                 shared_pin_writer)
         if self._writer is None:
             self._writer = shared_pin_writer()
         setup = [("pin_mode", (self.pin_number, _UNOQ_PULL_MODE[self.pull]))]
@@ -1417,7 +1436,7 @@ class InputPinUnoQ(InputPin):
                 self._listener = shared_edge_listener()
             self._on_input = on_input
             self._listener.register(self.pin_number, self._on_edges)
-            setup.append(("watch_edges", (self.pin_number, edge)))
+            setup.append(("watch_debounced" if self.debounce else "watch_edges", (self.pin_number, edge)))
         try:
             # Registered with the writer so an MCU reset sets it up again;
             # with no value, it is never written.
@@ -1431,6 +1450,11 @@ class InputPinUnoQ(InputPin):
                 raise RuntimeError(
                     f"InputPin {self.pin.value!r} cannot watch edges while {partner.value!r} does: "
                     f"they share an interrupt line, so only one of them can at a time.") from e
+            raise
+        except UnoQBridgeError as e:
+            if "watch_debounced not available" in str(e):
+                raise UnoQBridgeError(f"InputPin {self.pin.value!r} cannot debounce: the sketch on the MCU is an older "
+                                      f"one.  Flash arduino/unoq_pins/ again.") from e
             raise
         self._started = True
         self._state = self.input()

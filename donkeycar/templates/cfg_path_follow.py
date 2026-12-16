@@ -370,7 +370,15 @@ ENCODER_TYPE = 'GPIO'           # What kind of encoder? GPIO|arduino.
                                 #   See 'arduino/mono_encoder/mono_encoder.ino' (single-channel) and
                                 #   'arduino/quadrature_encoder/quadrature_encoder.ino' for Arduino sketches that implement both a
                                 #   continuous and on demand protocol for sending readings from the microcontroller to the host.
-ENCODER_PPR = 20                # encoder's pulses (ticks) per revolution of encoder shaft.
+ENCODER_PPR = 20                # encoder's ticks per revolution of encoder shaft.  This depends on ENCODER_MODE: a wheel
+                                # with 20 slots gives 20 in "INTERRUPT" mode, but 40 in "DEBOUNCED" mode.
+ENCODER_MODE = "INTERRUPT"      # how pulses are counted when ENCODER_TYPE is 'GPIO': "INTERRUPT" or "DEBOUNCED".
+                                # - "INTERRUPT" counts one tick per pulse, as fast as they come.  It suits clean signals, such as
+                                #   high-resolution optical and Hall encoders.
+                                # - "DEBOUNCED" ignores contact bounce and noise, and counts both edges of each pulse, which doubles
+                                #   the resolution.  It suits mechanical encoders and the slotted wheels on cheap yellow motors.
+                                #   Only an Arduino UNO Q's pins ("UNOQ.D8") have it.  Above 312 pulses (625 ticks) per second
+                                #   it stops counting, so the car seems to stand still.
 ENCODER_PULL = "NONE"           # pull resistor on the encoder's input pin(s) when ENCODER_TYPE is 'GPIO': "NONE", "UP" or "DOWN".
                                 # Use "UP" for an encoder with an open-collector or open-drain output and no pull-up of its own.
 ENCODER_DEBOUNCE_NS = 0         # currently ignored; pulses on a GPIO encoder pin are not debounced.

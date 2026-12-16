@@ -2,11 +2,11 @@ from abc import (ABC, abstractmethod)
 import logging
 import threading
 import time
-from typing import Tuple
+from typing import Dict, Tuple
 
 from donkeycar.utils import is_number_type
 from donkeycar.parts.serial_port import SerialPort
-from donkeycar.parts.pins import InputPin, PinEdge
+from donkeycar.parts.pins import InputPin, PinEdge, PinPull, input_pin_by_id
 
 
 logger = logging.getLogger("donkeycar.parts.tachometer")
@@ -296,13 +296,15 @@ class GpioEncoder(AbstractEncoder):
     :debounce_ns: int number of nano seconds before accepting another 
                   encoder signal.  This is used to ignore bounces.
     :debug: bool True to output extra logging
+    :edge: PinEdge to count; PinEdge.BOTH gives two ticks per pulse
     """
-    def __init__(self, gpio_pin: InputPin, debounce_ns:int=0, debug=False):
+    def __init__(self, gpio_pin: InputPin, debounce_ns:int=0, debug=False, edge:int=PinEdge.RISING):
         # validate gpio_pin
         if gpio_pin is None:
             raise ValueError('The encoder input pin must be a valid InputPin.')
 
         self.debug = debug
+        self.edge = edge
         self.counter = 0
         self._cb_counter = 0
         self.direction = 0
@@ -336,7 +338,7 @@ class GpioEncoder(AbstractEncoder):
             
     def start_ticks(self):
         # configure GPIO pin
-        self.pin.start(on_input=lambda: self._cb(), edge=PinEdge.RISING)
+        self.pin.start(on_input=lambda: self._cb(), edge=self.edge)
         logger.info(f'GpioEncoder on {self.pin_name} started.')
 
     def poll_ticks(self, direction:int):  
@@ -365,6 +367,35 @@ class GpioEncoder(AbstractEncoder):
         """
         with self.lock:
             return self.counter if encoder_index == 0 else 0
+
+
+def gpio_encoder(pin_id: str, mode: str = "INTERRUPT", pull: str = "NONE", debounce_ns: int = 0,
+                 debug: bool = False) -> GpioEncoder:
+    """
+    Make a single-channel encoder on a pin, as configured in myconfig.py.
+    :param pin_id: pin specifier string, like "RPI_GPIO.BOARD.13" (ODOM_PIN)
+    :param mode: ENCODER_MODE; "INTERRUPT" counts one tick per pulse;
+                 "DEBOUNCED" ignores contact bounce and counts both edges,
+                 so two ticks per pulse, on UNOQ pins only
+    :param pull: ENCODER_PULL; "NONE", "UP" or "DOWN"
+    :param debounce_ns: ENCODER_DEBOUNCE_NS, which GpioEncoder ignores
+    :param debug: True to output extra logging
+    :except: ValueError for an unknown mode or pull, or a pin that cannot
+             debounce
+    """
+    edges: Dict[str, int] = {"INTERRUPT": PinEdge.RISING, "DEBOUNCED": PinEdge.BOTH}
+    pulls: Dict[str, int] = {"NONE": PinPull.PULL_NONE, "UP": PinPull.PULL_UP, "DOWN": PinPull.PULL_DOWN}
+    if mode not in edges:
+        raise ValueError(f"ENCODER_MODE is {mode!r}; it must be one of {', '.join(edges)}")
+    if pull not in pulls:
+        raise ValueError(f"ENCODER_PULL is {pull!r}; it must be one of {', '.join(pulls)}")
+    try:
+        pin = input_pin_by_id(pin_id, pulls[pull], debounce=mode == "DEBOUNCED")
+    except ValueError as e:
+        if mode == "DEBOUNCED":
+            raise ValueError(f"ENCODER_MODE 'DEBOUNCED': {e}") from e
+        raise
+    return GpioEncoder(pin, debounce_ns, debug, edges[mode])
 
 
 class MockEncoder(AbstractEncoder):
@@ -601,7 +632,6 @@ if __name__ == "__main__":
     from threading import Thread
     import sys
     import time
-    from donkeycar.parts.pins import input_pin_by_id
 
     # parse arguments
     parser = argparse.ArgumentParser()
@@ -621,6 +651,10 @@ if __name__ == "__main__":
                         help="Serial encoder index (0 based) if more than one encoder")
     parser.add_argument("-p", "--pin", type=str, default=None,
                         help="pin specifier for encoder InputPin, like 'RPI_GPIO.BCM.22'")  # noqa
+    parser.add_argument("-em", "--encoder-mode", type=str, default="INTERRUPT", choices=["INTERRUPT", "DEBOUNCED"],
+                        help="how to count pulses on --pin, as ENCODER_MODE in myconfig.py")
+    parser.add_argument("-pu", "--pull", type=str, default="NONE", choices=["NONE", "UP", "DOWN"],
+                        help="pull resistor on --pin, as ENCODER_PULL in myconfig.py")
     parser.add_argument("-dbc", "--debounce-ns", type=int, default=100,
                         help="debounce delay in nanoseconds for reading gpio pin")  # noqa
     parser.add_argument("-db", "--debug", action='store_true', help = "show debug output")
@@ -688,7 +722,7 @@ if __name__ == "__main__":
                 debug=args.debug)
         if args.pin is not None:
             tachometer = Tachometer(
-                encoder=GpioEncoder(gpio_pin=input_pin_by_id(args.pin), debounce_ns=args.debounce_ns, debug=args.debug),
+                encoder=gpio_encoder(args.pin, args.encoder_mode, args.pull, args.debounce_ns, args.debug),
                 ticks_per_revolution=args.pulses_per_revolution, 
                 direction_mode=args.direction_mode,
                 debug=args.debug)
