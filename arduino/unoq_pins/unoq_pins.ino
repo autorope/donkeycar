@@ -1056,18 +1056,23 @@ static void start_hardware_watchdog() {
 static inline void feed_hardware_watchdog() { IWDG->KR = 0xAAAA; }
 
 /* Host silence: stop every PWM pin's pulses.  Duty 0 keeps the timer and
- * frequency, so the host's next duty write resumes it. */
+ * frequency, so the host's next duty write resumes it.  If a pin does not
+ * stop, the next pass of loop() tries it again. */
 static void check_host_silence() {
   if (tripped || millis() - last_host_ms <= FAILSAFE_MS) return;
-  tripped = true;
-  /* Count only a trip that stopped pulses, so the host resends its values
-   * only when something actually changed. */
-  bool stopped = false;
+  bool stopped = false, failed = false;
   for (int n = 0; n < HEADER_PINS; n++) {
     if (pins[n].mode != MODE_PWM || pins[n].value == 0) continue;
-    if (apply_pwm(n, pins[n].hz, 0) == 0) pins[n].value = 0;
-    stopped = true;
+    if (apply_pwm(n, pins[n].hz, 0) == 0) {
+      pins[n].value = 0;
+      stopped = true;
+    } else {
+      failed = true;
+    }
   }
+  tripped = !failed;
+  /* Count only a trip that stopped pulses, so the host resends its values
+   * only when something actually changed. */
   if (stopped) trips++;
 }
 
