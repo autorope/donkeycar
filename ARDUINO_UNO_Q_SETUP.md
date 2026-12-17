@@ -91,6 +91,24 @@ drive loop kept its rate throughout, so nothing but the pictures showed it. On
 a better supply, with the same camera and hub, every frame was complete. **Look
 at a few recorded images before you collect training data.**
 
+**If the board keeps restarting, suspect the power supply first.** Use one that
+gives 5 V at 3 A; a hub and camera draw from it too. On a USB charger, with a
+hub, a camera and a PCA9685 attached, a board restarted every few seconds and
+dropped off the network. It ran normally on an Arduino supply plugged into the
+hub's USB-C/PD port, with the PCA9685 removed. Both changed at once, so the
+charger is the likely cause, not a proven one. To find yours, shut the board
+down, unplug everything from it but its power, then add things back one at a
+time. `last -x` lists each restart that was not a clean shutdown as `crash`.
+
+**If the camera has no video device, try another port on the hub.** On one port
+the board misread the camera's USB description, twice, so `lsusb` listed the
+camera but it had no `/dev/video*` entry. Another port on the same hub worked.
+The sign is `No valid video chain found` in the kernel log:
+
+```bash
+journalctl -k -b | grep -iE "uvc|usb 1-"
+```
+
 **Check the camera's index after every reboot.** The board's own video decoder
 and encoder are `/dev/video*` devices too, and they can trade places with the
 camera when the board starts. List them with:
@@ -107,7 +125,8 @@ video3: qcom-venus-decoder
 ```
 
 Set `CAMERA_INDEX` to the lowest number carrying your camera's name, here 0. If
-it names the decoder instead, the car stops with "Unable to start CvCam".
+it names the encoder or decoder instead, the car stops with "Unable to start
+CvCam".
 
 ## The header pins belong to the MCU
 
