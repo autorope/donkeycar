@@ -262,7 +262,8 @@ DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE"
 # Drive train for RC car with a steering servo and ESC.
 # Uses a PwmPin for steering (servo) and a second PwmPin for throttle (ESC)
 # Base PWM Frequence is presumed to be 60hz; use PWM_xxxx_SCALE to adjust pulse with for non-standard PWM frequencies
-# Requires calibration using 'donkey calibrate'.
+# Requires calibration using 'donkey calibrate --pwm-pin <pin id>', with a pin id
+# from the settings below.
 # On an Arduino UNO Q use its header pins, e.g. "UNOQ.D2" for steering and
 # "UNOQ.D5" for throttle, with the unoq_pins sketch on its MCU; any of its 13
 # PWM pins will do (see the UNOQ pin specifier notes below).

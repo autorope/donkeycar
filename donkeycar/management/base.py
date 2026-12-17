@@ -201,6 +201,12 @@ class CalibrateCar(BaseCommand):
             help='Use arduino pin for PWM (calibrate pin=<channel>)')
         parser.set_defaults(arduino=False)
         parsed_args = parser.parse_args(args)
+        if parsed_args.arduino and parsed_args.channel is None:
+            parser.error("--arduino needs --channel, the Arduino pin to calibrate")
+        if parsed_args.pwm_pin is None and parsed_args.channel is None:
+            parser.error(
+                "say what to calibrate: --pwm-pin with a pin id, like PCA9685.1:40.1 or "
+                "UNOQ.D2, or --channel with a PCA9685 channel")
         return parsed_args
 
     def run(self, args):
