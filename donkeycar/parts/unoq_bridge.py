@@ -93,11 +93,19 @@ def _connect(address: str, timeout: float) -> socket.socket:
                 "Is the arduino-router service running?") from e
         return sock
     if address.startswith("tcp://"):
-        host, _, port = address[len("tcp://"):].rpartition(":")
+        host, _, port_text = address[len("tcp://"):].rpartition(":")
+        try:
+            port = int(port_text)
+        except ValueError:
+            port = 0
+        if not host or not 0 < port < 65536:
+            raise UnoQBridgeError(
+                f"Malformed bridge address {address!r}; expected tcp://host:port, "
+                "with a port from 1 to 65535")
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(timeout)
         try:
-            sock.connect((host, int(port)))
+            sock.connect((host, port))
         except OSError as e:
             sock.close()
             raise UnoQBridgeError(f"Cannot reach arduino-router at {address}: {e}") from e

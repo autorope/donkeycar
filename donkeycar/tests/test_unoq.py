@@ -5,6 +5,7 @@ No hardware, no arduino-router and no MCU: a fake socket speaks MsgPack-RPC
 back, so these run anywhere.
 """
 import queue
+import socket
 import threading
 
 import pytest
@@ -236,6 +237,23 @@ def test_close_is_idempotent_and_blocks_further_calls():
 def test_unsupported_address_is_rejected():
     with pytest.raises(UnoQBridgeError, match="Unsupported bridge address"):
         UnoQBridge(address="serial:///dev/ttyHS1")
+
+
+@pytest.mark.parametrize("address", [
+    "tcp://localhost", "tcp://localhost:", "tcp://:7500", "tcp://", "tcp://localhost:http",
+    "tcp://localhost:0", "tcp://localhost:65536", "tcp://localhost:-1", "tcp://localhost:7500/",
+])
+def test_malformed_tcp_address_is_rejected(address: str) -> None:
+    with pytest.raises(UnoQBridgeError, match="expected tcp://host:port"):
+        UnoQBridge(address=address)
+
+
+def test_well_formed_tcp_address_connects() -> None:
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        with UnoQBridge(address=f"tcp://127.0.0.1:{port}"):
+            connection, _ = server.accept()
+            connection.close()
 
 
 def test_context_manager_closes():
