@@ -77,6 +77,11 @@ USE_SSD1306_128_32 = False    # Enable the SSD_1306 OLED Display
 SSD1306_128_32_I2C_ROTATION = 0 # 0 = text is right-side up, 1 = rotated 90 degrees clockwise, 2 = 180 degrees (flipped), 3 = 270 degrees
 SSD1306_RESOLUTION = 1 # 1 = 128x32; 2 = 128x64
 
+# On an Arduino UNO Q, the I2C bus that the OLED display and a bno08x IMU are
+# on: 0 for the pins D20 (SDA) and D21 (SCL), 2 for A4 (SDA) and A5 (SCL).
+# None on every other board. See "I2C devices" in ARDUINO_UNO_Q_SETUP.md.
+UNOQ_I2C_BUS = None
+
 
 #
 # MEASURED ROBOT PROPERTIES
@@ -387,7 +392,7 @@ USE_JOYSTICK_AS_DEFAULT = False      #when starting the manage.py, when True, wi
 JOYSTICK_MAX_THROTTLE = 0.5         #this scalar is multiplied with the -1 to 1 throttle value to limit the maximum throttle. This can help if you drop the controller or just don't need the full speed available.
 JOYSTICK_STEERING_SCALE = 1.0       #some people want a steering that is less sensitve. This scalar is multiplied with the steering -1 to 1. It can be negative to reverse dir.
 AUTO_RECORD_ON_THROTTLE = False     #if true, we will record whenever throttle is not zero. if false, you must manually toggle recording with some other trigger. Usually circle button on joystick.
-CONTROLLER_TYPE = 'xbox'            #(ps3|ps4|xbox|xbox-usb|pigpio_rc|nimbus|wiiu|F710|rc3|MM1|custom) custom uses JOYSTICK_BUTTON_NAMES, JOYSTICK_AXIS_NAMES, and CONTROLLER_BEHAVIOR_MAP generated with `donkey createjs`
+CONTROLLER_TYPE = 'xbox'            #(ps3|ps4|xbox|xbox-usb|pigpio_rc|UNOQ|nimbus|wiiu|F710|rc3|MM1|custom) custom uses JOYSTICK_BUTTON_NAMES, JOYSTICK_AXIS_NAMES, and CONTROLLER_BEHAVIOR_MAP generated with `donkey createjs`
 USE_NETWORKED_JS = False            #should we listen for remote joystick control over the network?
 NETWORK_JS_SERVER_IP = None         #when listening for network joystick control, which ip is serving this information
 JOYSTICK_DEADZONE = 0.01            # when non zero, this is the smallest throttle before recording triggered.

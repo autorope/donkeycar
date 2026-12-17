@@ -120,6 +120,11 @@ SSD1306_128_32_I2C_ROTATION = 0
 # OLED Resolution: 1 = 128x32, 2 = 128x64.
 SSD1306_RESOLUTION = 1
 
+# On an Arduino UNO Q, the I2C bus that the OLED display and a bno08x IMU are
+# on: 0 for the pins D20 (SDA) and D21 (SCL), 2 for A4 (SDA) and A5 (SCL).
+# None on every other board. See "I2C devices" in ARDUINO_UNO_Q_SETUP.md.
+UNOQ_I2C_BUS = None
+
 
 # ------------------------------------------------------------------------------
 # INPUT DEVICES (JOYSTICK / CONTROLLER)
@@ -152,7 +157,7 @@ JOYSTICK_DEVICE_FILE = "/dev/input/js0"
 # The type of controller being used.
 # Options: 'ps3', 'ps3sixad', 'ps3old', 'ps3pc', 'ps4', 'xbox', 'xbox-usb',
 #          'nimbus', 'wiiu', 'F710', 'rc3', 'MM1' (use for RC Hat),
-#          'pigpio_rc', 'custom'
+#          'pigpio_rc', 'UNOQ' (an RC receiver on an Arduino UNO Q), 'custom'
 # 'xbox' is an Xbox pad paired over Bluetooth, which squeezes both triggers
 # to stop the car; 'xbox-usb' is one on a USB cable, which reports different
 # codes for the right stick and the triggers.
@@ -257,7 +262,11 @@ DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE"
 # Drive train for RC car with a steering servo and ESC.
 # Uses a PwmPin for steering (servo) and a second PwmPin for throttle (ESC)
 # Base PWM Frequence is presumed to be 60hz; use PWM_xxxx_SCALE to adjust pulse with for non-standard PWM frequencies
-# Requires calibration using 'donkey calibrate'.
+# Requires calibration using 'donkey calibrate --pwm-pin <pin id>', with a pin id
+# from the settings below.
+# On an Arduino UNO Q use its header pins, e.g. "UNOQ.D2" for steering and
+# "UNOQ.D5" for throttle, with the unoq_pins sketch on its MCU; any of its 13
+# PWM pins will do (see the UNOQ pin specifier notes below).
 PWM_STEERING_THROTTLE = {
 	"PWM_STEERING_PIN": "PCA9685.1:40.1",   # Pin for steering servo
 	"PWM_STEERING_SCALE": 1.0,              # PWM frequency compensation
@@ -299,6 +308,9 @@ PWM_STEERING_THROTTLE = {
 # - use PCA9685 for PCA9685 pin output
 #   - include colon separated I2C channel and address 
 #   - for example "PCA9685.1:40.13"
+# - use UNOQ for an Arduino UNO Q's header pins, by their silkscreen names
+#   - for example "UNOQ.D2" or "UNOQ.A0"
+#   - flash arduino/unoq_pins/ to the board's MCU first
 # - RPI_GPIO, PIGPIO and PCA9685 can be mixed arbitrarily,
 #   although it is discouraged to mix RPI_GPIO and PIGPIO.
 #
@@ -482,17 +494,100 @@ MM1_MAX_REVERSE = 1000
 MM1_SHOW_STEERING_VALUE = False
 MM1_SERIAL_PORT = '/dev/ttyAMA0'
 
+#
+# Configuration for the Arduino UNO Q, and for CONTROLLER_TYPE = "UNOQ"
+#
+# On the Arduino UNO Q the header pins belong to the board's STM32 MCU rather
+# than to Linux, so every UNOQ pin, and any RC receiver, is reached through
+# the MCU.  Flash arduino/unoq_pins/ to it first; see ARDUINO_UNO_Q_SETUP.md.
+# Drive the servo and ESC with DRIVE_TRAIN_TYPE = "PWM_STEERING_THROTTLE".
+#
+# CONTROLLER_TYPE = "UNOQ" reads an RC receiver: the MCU times its pulses on
+# the pins below.  Pulse widths are in microseconds, as for the MM1.  The mode
+# channel is reported as the axis 'switch', which does nothing unless
+# CONTROLLER_BEHAVIOR_MAP uses it.
+UNOQ_BRIDGE_ADDRESS = 'unix:///var/run/arduino-router.sock'
+UNOQ_RC_STEERING_PIN = "UNOQ.D3"   # receiver steering channel
+UNOQ_RC_THROTTLE_PIN = "UNOQ.D4"   # receiver throttle channel
+UNOQ_RC_MODE_PIN = "UNOQ.D6"       # receiver mode channel, or None
+UNOQ_MAX_FORWARD = 2000       # receiver pulse width for full throttle
+UNOQ_STOPPED_PWM = 1500       # receiver pulse width for neutral throttle
+UNOQ_MAX_REVERSE = 1000       # receiver pulse width for full reverse
+UNOQ_SHOW_STEERING_VALUE = False
+UNOQ_RC_POLL = False          # True polls the MCU instead of receiving pushes
+
 
 # ------------------------------------------------------------------------------
 # SENSORS & ADD-ONS
 # ------------------------------------------------------------------------------
 
-# ODOMETRY: Set to True if you have an encoder/odometer installed.
-HAVE_ODOM = False
-ENCODER_TYPE = 'GPIO'       # GPIO|Arduino|Astar 
-MM_PER_TICK = 12.7625       # Calibration: MM travel per encoder tick
-ODOM_PIN = 13               # GPIO pin for encoder
-ODOM_DEBUG = False          
+# MEASURED ROBOT PROPERTIES: measure your own car if you use odometry.
+AXLE_LENGTH = 0.03     # length of axle; distance between left and right wheels in meters
+WHEEL_BASE = 0.1       # distance between front and back wheels in meters
+WHEEL_RADIUS = 0.0315  # radius of wheel in meters
+MAX_STEERING_ANGLE = 3.141592653589793 / 4  # for car-like robot; maximum steering angle in radians (corresponding to tire angle at steering == -1)
+
+# ODOMETRY: Set HAVE_ODOM to True if you have an encoder/odometer installed.
+# This adds the speed to each recording as 'enc/speed', so move any recordings made
+# without it out of data/ first: one tub cannot hold both.
+HAVE_ODOM = False               # Do you have an odometer/encoder
+HAVE_ODOM_2 = False             # Do you have a second odometer/encoder as in a differential drive robot.
+                                # In this case, the 'first' encoder is the left wheel encoder and
+                                # the second encoder is the right wheel encoder.
+ENCODER_TYPE = 'GPIO'           # What kind of encoder? GPIO|arduino.
+                                # - 'GPIO' refers to direct connect of a single-channel encoder to an RPi/Jetson GPIO header pin.
+                                #   Set ODOM_PIN to the pin's specifier string, like "RPI_GPIO.BOARD.13",
+                                #   "PIGPIO.BCM.27" or, on an Arduino UNO Q, "UNOQ.D8".
+                                # - 'arduino' generically refers to any microcontroller connected over a serial port.
+                                #   Set ODOM_SERIAL to the serial port that connects the microcontroller.
+                                #   See 'arduino/mono_encoder/mono_encoder.ino' (single-channel) and
+                                #   'arduino/quadrature_encoder/quadrature_encoder.ino' for Arduino sketches that implement both a
+                                #   continuous and on demand protocol for sending readings from the microcontroller to the host.
+ENCODER_PPR = 20                # encoder's ticks per revolution of encoder shaft.  This depends on ENCODER_MODE: a wheel
+                                # with 20 slots gives 20 in "INTERRUPT" mode, but 40 in "DEBOUNCED" mode.  A quadrature encoder
+                                # (ODOM_DATA_PIN) gives twice its rated cycles per turn in both.
+ENCODER_MODE = "INTERRUPT"      # how pulses are counted when ENCODER_TYPE is 'GPIO': "INTERRUPT" or "DEBOUNCED".
+                                # - "INTERRUPT" counts one tick per pulse, as fast as they come.  It suits clean signals, such as
+                                #   high-resolution optical and Hall encoders.
+                                # - "DEBOUNCED" ignores contact bounce and noise, and counts both edges of each pulse, which doubles
+                                #   the resolution.  It suits mechanical encoders and the slotted wheels on cheap yellow motors.
+                                #   Only an Arduino UNO Q's pins ("UNOQ.D8") have it.  Above 312 pulses (625 ticks) per second
+                                #   it stops counting, so the car seems to stand still.
+ENCODER_PULL = "NONE"           # pull resistor on the encoder's input pin(s) when ENCODER_TYPE is 'GPIO': "NONE", "UP" or "DOWN".
+                                # Use "UP" for an encoder with an open-collector or open-drain output and no pull-up of its own.
+ENCODER_DEBOUNCE_NS = 0         # currently ignored; pulses on a GPIO encoder pin are not debounced.
+FORWARD_ONLY = 1
+FORWARD_REVERSE = 2
+FORWARD_REVERSE_STOP = 3
+TACHOMETER_MODE=FORWARD_REVERSE # FORWARD_ONLY, FORWARD_REVERSE or FORWARD_REVERSE_STOP
+                                # For dual channel quadrature encoders, 'FORWARD_ONLY' is always the correct mode.
+                                # For single-channel encoders, the tachometer mode depends upon the application.
+                                # - FORWARD_ONLY always increments ticks; effectively assuming the car is always moving forward
+                                #   and always has a positive throttle. This is best for racing on wide open circuits where
+                                #   the car is always under throttle and where we are not trying to model driving backwards or stopping.
+                                # - FORWARD_REVERSE uses the throttle value to decide if the car is moving forward or reverse
+                                #   increments or decrements ticks accordingly.  In the case of a zero throttle, ticks will be
+                                #   incremented or decremented based on the last non-zero throttle; effectively modelling 'coasting'.
+                                #   This can work well in situations where the car will be making progress even when the throttle
+                                #   drops to zero.  For instance, in a race situation where the car may coast to slow down but not
+                                #   actually stop.
+                                # - FORWARD_REVERSE_STOP uses the throttle value to decide if the car is moving forward or reverse or stopped.
+                                #   This works well for a slower moving robot in situations where the robot is changing direction; for instance
+                                #   when doing SLAM, the robot will explore the room slowly and may need to backup.
+MM_PER_TICK = WHEEL_RADIUS * 2 * 3.141592653589793 * 1000 / ENCODER_PPR           # How much travel with a single encoder tick, in mm. Roll you car a meter and divide total ticks measured by 1,000
+ODOM_SERIAL = '/dev/ttyACM0'    # serial port when ENCODER_TYPE is 'arduino'
+ODOM_SERIAL_BAUDRATE = 115200   # baud rate for serial port encoder
+ODOM_PIN = "RPI_GPIO.BOARD.13"  # if using ENCODER_TYPE=GPIO, specifier of the pin to use as input.
+                                # The DC_TWO_WHEEL and DC_TWO_WHEEL_L298N defaults also use pin 13; change one if you use both.
+ODOM_PIN_2 = "RPI_GPIO.BOARD.29" # pin specifier for second encoder in differential drivetrains
+ODOM_DATA_PIN = None            # for a quadrature (two-channel) encoder, the pin of its data channel; ODOM_PIN is then its clock.
+                                # Only an Arduino UNO Q's pins ("UNOQ.D10") have this.  The encoder then measures direction itself,
+                                # whatever TACHOMETER_MODE says, and gives two ticks per cycle, so set ENCODER_PPR to twice its
+                                # rated cycles per turn.  If it counts backwards, swap its two pins here.
+ODOM_DATA_PIN_2 = None          # the same for the second encoder; on a differential drive it usually needs its pins swapped
+ODOM_SMOOTHING = 1              # number of odometer readings to use when calculating velocity ('enc/speed').
+                                # Readings are about 10 ms apart; more of them give a steadier speed that lags further behind.
+ODOM_DEBUG = False              # Write out values on vel and distance as it runs
 
 # LIDAR: Set to True if you have a LIDAR (RP or YD).
 USE_LIDAR = False

@@ -59,6 +59,28 @@ pi = [
     "plotly",
     "albumentations",
 ]
+unoq = [
+    # The Arduino Uno Q runs Debian on aarch64 with no C toolchain in the
+    # stock image, so every dependency here must ship an aarch64 wheel or be
+    # pure Python.
+    #
+    # There is deliberately no PCA9685 driver here: the MCU drives the servo
+    # and ESC directly, as UNOQ pins; see donkeycar/parts/pins.py and
+    # arduino/unoq_pins/.  The drivers for an I2C display or IMU are optional;
+    # see "I2C devices" in ARDUINO_UNO_Q_SETUP.md.
+    #
+    # msgpack is for talking MsgPack-RPC to arduino-router, which is how we
+    # reach the MCU.  Arduino's own client for this ships only inside App
+    # Lab's Docker image, so donkeycar speaks the protocol itself.
+    "msgpack",
+    "ai-edge-litert>=2.1.4",
+    "opencv-contrib-python",
+    "matplotlib",
+    "pandas",
+    "plotly",
+    "albumentations",
+]
+
 nano = [
     "adafruit-circuitpython-pca9685",
     "adafruit-circuitpython-ssd1306",

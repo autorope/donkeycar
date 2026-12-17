@@ -44,6 +44,7 @@ from donkeycar.parts.controls.gamepads import (
 from donkeycar.parts.controls.pygame_device import PyGamePS4Joystick
 from donkeycar.parts.controls.rc import RCReceiver
 from donkeycar.parts.controls.robohat import RoboHATController
+from donkeycar.parts.controls.unoq import UnoQRCReceiver
 from donkeycar.parts.controls.mapping import (
     CHAOS_MONKEY_LEFT,
     CHAOS_MONKEY_RIGHT,
@@ -275,7 +276,7 @@ DEFAULT_BEHAVIOR_MAPS: dict[str, BehaviorMap] = {
     # The RC receivers the templates read directly.  Each reports its
     # channels as the axes steering and throttle, already positive for
     # forward; get_control_scaling keeps the gamepad inversion off them.
-    # pigpio_rc's third channel, the switch, is left unbound: legacy held
+    # The third channel of pigpio_rc and UNOQ, the switch, is left unbound: legacy held
     # the pilot mode at 'local' while it was up, and an axis state bound
     # straight to a toggle would toggle on every pass.
     #
@@ -284,6 +285,10 @@ DEFAULT_BEHAVIOR_MAPS: dict[str, BehaviorMap] = {
         THROTTLE: format_axis_event('throttle'),
     },
     'pigpio_rc': {
+        STEERING: format_axis_event('steering'),
+        THROTTLE: format_axis_event('throttle'),
+    },
+    'UNOQ': {
         STEERING: format_axis_event('steering'),
         THROTTLE: format_axis_event('throttle'),
     },
@@ -400,6 +405,7 @@ def get_behavior_map(cfg: Any) -> BehaviorMap:
 RC_RECEIVER_TYPES: dict[str, type[AbstractInputController]] = {
     'MM1': RoboHATController,
     'pigpio_rc': RCReceiver,
+    'UNOQ': UnoQRCReceiver,
 }
 
 

@@ -510,7 +510,8 @@ def drive(cfg, model_path=None, use_joystick=False, model_type=None,
     if cfg.USE_SSD1306_128_32:
         from donkeycar.parts.oled import OLEDPart
         auto_record_on_throttle = cfg.USE_JOYSTICK_AS_DEFAULT and cfg.AUTO_RECORD_ON_THROTTLE
-        oled_part = OLEDPart(cfg.SSD1306_128_32_I2C_ROTATION, cfg.SSD1306_RESOLUTION, auto_record_on_throttle)
+        oled_part = OLEDPart(cfg.SSD1306_128_32_I2C_ROTATION, cfg.SSD1306_RESOLUTION, auto_record_on_throttle,
+                             i2c=configured_i2c(cfg))
         V.add(oled_part, inputs=['recording', 'tub/num_records', 'user/mode'], outputs=[], threaded=True)
 
     #
@@ -730,6 +731,20 @@ def add_user_controller(V, cfg, use_joystick, input_image='ui/image_array'):
             port=RealSerialPort(cfg.MM1_SERIAL_PORT),
             steering_mid=cfg.MM1_STEERING_MID,
             show_steering=cfg.MM1_SHOW_STEERING_VALUE)
+    elif controller_type == 'UNOQ':
+        # getattr: only cfg_complete.py has these settings
+        from donkeycar.parts.controls import UnoQRCReceiver
+        from donkeycar.parts.unoq_bridge import DEFAULT_ADDRESS
+        controller = UnoQRCReceiver(
+            steering_pin=getattr(cfg, 'UNOQ_RC_STEERING_PIN', 'UNOQ.D3'),
+            throttle_pin=getattr(cfg, 'UNOQ_RC_THROTTLE_PIN', 'UNOQ.D4'),
+            mode_pin=getattr(cfg, 'UNOQ_RC_MODE_PIN', 'UNOQ.D6'),
+            address=getattr(cfg, 'UNOQ_BRIDGE_ADDRESS', DEFAULT_ADDRESS),
+            max_forward=getattr(cfg, 'UNOQ_MAX_FORWARD', 2000),
+            stopped=getattr(cfg, 'UNOQ_STOPPED_PWM', 1500),
+            max_reverse=getattr(cfg, 'UNOQ_MAX_REVERSE', 1000),
+            show_steering=getattr(cfg, 'UNOQ_SHOW_STEERING_VALUE', False),
+            poll_mcu=getattr(cfg, 'UNOQ_RC_POLL', False))
     elif cfg.USE_NETWORKED_JS:
         #
         # A controller on another machine.  It is an input controller like
@@ -999,10 +1014,12 @@ def get_camera(cfg):
                            vflip=cfg.CAMERA_VFLIP, hflip=cfg.CAMERA_HFLIP)
         elif cfg.CAMERA_TYPE == "WEBCAM":
             from donkeycar.parts.camera import Webcam
-            cam = Webcam(image_w=cfg.IMAGE_W, image_h=cfg.IMAGE_H, image_d=cfg.IMAGE_DEPTH)
+            cam = Webcam(image_w=cfg.IMAGE_W, image_h=cfg.IMAGE_H, image_d=cfg.IMAGE_DEPTH,
+                         camera_index=cfg.CAMERA_INDEX)
         elif cfg.CAMERA_TYPE == "CVCAM":
             from donkeycar.parts.cv import CvCam
-            cam = CvCam(image_w=cfg.IMAGE_W, image_h=cfg.IMAGE_H, image_d=cfg.IMAGE_DEPTH)
+            cam = CvCam(image_w=cfg.IMAGE_W, image_h=cfg.IMAGE_H, image_d=cfg.IMAGE_DEPTH,
+                        iCam=cfg.CAMERA_INDEX)
         elif cfg.CAMERA_TYPE == "CSIC":
             from donkeycar.parts.camera import CSICamera
             cam = CSICamera(image_w=cfg.IMAGE_W, image_h=cfg.IMAGE_H, image_d=cfg.IMAGE_DEPTH,
@@ -1143,17 +1160,41 @@ def add_odometry(V, cfg, threaded=True):
 
 
 #
+# I2C bus for the display and IMU
+#
+def configured_i2c(cfg):
+    """
+    :return: the Arduino UNO Q's I2C bus that UNOQ_I2C_BUS picks, or None to
+             use the board's own, as on every other board
+    """
+    bus = getattr(cfg, 'UNOQ_I2C_BUS', None)
+    if bus is None:
+        return None
+    from donkeycar.parts.unoq import DEFAULT_ADDRESS, shared_i2c
+    return shared_i2c(bus, getattr(cfg, 'UNOQ_BRIDGE_ADDRESS', DEFAULT_ADDRESS))
+
+
+#
 # IMU setup
 #
 def add_imu(V, cfg):
     imu = None
     if cfg.HAVE_IMU:
+        on_unoq = getattr(cfg, 'UNOQ_I2C_BUS', None) is not None
         if cfg.IMU_SENSOR.lower() == "bno08x":
             from donkeycar.parts.imu import Bno08xIMU
-            imu = Bno08xIMU(addr=cfg.IMU_ADDRESS)
+            if on_unoq:
+                # Its I2C is too slow for the usual 20 readings a second.
+                imu = Bno08xIMU(addr=cfg.IMU_ADDRESS, i2c=configured_i2c(cfg),
+                                report_interval_us=100_000)
+            else:
+                imu = Bno08xIMU(addr=cfg.IMU_ADDRESS)
             V.add(imu,
                 outputs=['imu/accel', 'imu/gyro', 'imu/quat'], 
                 threaded=True)
+        elif on_unoq:
+            raise ValueError(f"IMU_SENSOR = {cfg.IMU_SENSOR!r} does not work on UNOQ_I2C_BUS; "
+                             "only 'bno08x' does")
         else:
             from donkeycar.parts.imu import IMU
             imu = IMU(sensor=cfg.IMU_SENSOR, addr=cfg.IMU_ADDRESS,

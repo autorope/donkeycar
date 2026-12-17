@@ -96,6 +96,9 @@ from donkeycar.parts.controls.rc import (
     RCReceiver as RCReceiver,
     RealPigpioDevice as RealPigpioDevice,
 )
+from donkeycar.parts.controls.unoq import (
+    UnoQRCReceiver as UnoQRCReceiver,
+)
 from donkeycar.parts.controls.pygame_device import (
     PyGameController as PyGameController,
     PyGameDevice as PyGameDevice,
@@ -168,6 +171,7 @@ __all__ = [
     'TogglePilotMode',
     'ToggleRecording',
     'TriggerThrottle',
+    'UnoQRCReceiver',
     'UserSteering',
     'UserThrottle',
     'ZmqPublisher',

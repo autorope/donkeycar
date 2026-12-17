@@ -640,11 +640,13 @@ class CvCam(object):
 
     def poll(self):
         if self.cap.isOpened():
-            _, self.frame = self.cap.read()
-            if self.frame is not None:
-                width, height = self.frame.shape[:2]
+            _, frame = self.cap.read()
+            if frame is not None:
+                height, width = frame.shape[:2]
                 if width != self.width or height != self.height:
-                    self.frame = cv2.resize(self.frame, (self.width, self.height))
+                    frame = cv2.resize(frame, (self.width, self.height))
+            # only now: run_threaded() may read it from another thread
+            self.frame = frame
 
     def update(self):
         '''

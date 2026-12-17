@@ -1,15 +1,30 @@
 import logging
 import time
-from typing import Tuple
+from typing import Any, Optional, Tuple
 
 from donkeycar.utils import is_number_type
 from donkeycar.parts.kinematics import NormalizeSteeringAngle, UnnormalizeSteeringAngle, TwoWheelSteeringThrottle
 from donkeycar.parts.kinematics import Unicycle, InverseUnicycle, UnicycleUnnormalizeAngularVelocity
 from donkeycar.parts.kinematics import Bicycle, InverseBicycle, BicycleUnnormalizeAngularVelocity
 from donkeycar.parts.kinematics import differential_steering
-from donkeycar.parts.tachometer import Tachometer, MockEncoder
+from donkeycar.parts.tachometer import AbstractEncoder, MockEncoder, Tachometer, gpio_encoder
 
 logger = logging.getLogger(__name__)
+
+
+def configured_gpio_encoder(cfg: Any, pin_id: str, data_pin_id: Optional[str]) -> AbstractEncoder:
+    """
+    An encoder on pin_id with the ENCODER_* settings, quadrature if it has a
+    data pin.  A configuration made before ENCODER_MODE or ENCODER_PULL
+    existed gets their defaults.
+    """
+    return gpio_encoder(pin_id,
+                        mode=getattr(cfg, "ENCODER_MODE", "INTERRUPT"),
+                        pull=getattr(cfg, "ENCODER_PULL", "NONE"),
+                        debounce_ns=cfg.ENCODER_DEBOUNCE_NS,
+                        debug=cfg.ODOM_DEBUG,
+                        data_pin_id=data_pin_id)
+
 
 class UnicycleDistance:
     def run(self, left, right):
@@ -28,8 +43,7 @@ class BicyclePose:
     def __init__(self, cfg, poll_delay_secs:float=0):
         from donkeycar.parts.serial_port import SerialPort
         from donkeycar.parts.tachometer import (Tachometer, SerialEncoder,
-                                                GpioEncoder, EncoderChannel,
-                                                MockEncoder)
+                                                EncoderChannel, MockEncoder)
         from donkeycar.parts.odometer import Odometer
 
         distance_per_revolution = cfg.WHEEL_RADIUS * 2 * 3.141592653589793
@@ -40,16 +54,13 @@ class BicyclePose:
         self.odometer = None
         self.steerer = None
         self.bicycle = None
-        self.Running = False
+        self.running = False
 
         self.inputs = (0, 0)  # (throttle, steering)
         self.reading = (0, 0, 0, 0, 0, 0, 0, 0, None)
 
         if cfg.ENCODER_TYPE == "GPIO":
-            from donkeycar.parts import pins
-            self.encoder = GpioEncoder(gpio_pin=pins.input_pin_by_id(cfg.ODOM_PIN),
-                        debounce_ns=cfg.ENCODER_DEBOUNCE_NS,
-                        debug=cfg.ODOM_DEBUG)
+            self.encoder = configured_gpio_encoder(cfg, cfg.ODOM_PIN, getattr(cfg, "ODOM_DATA_PIN", None))
         elif cfg.ENCODER_TYPE == "arduino":
             self.encoder = SerialEncoder(serial_port=SerialPort(cfg.ODOM_SERIAL, cfg.ODOM_SERIAL_BAUDRATE), debug=cfg.ODOM_DEBUG)
         elif cfg.ENCODER_TYPE.upper() == "MOCK":
@@ -86,7 +97,10 @@ class BicyclePose:
                 revolutions, timestamp = self.tachometer.run(throttle, timestamp)
                 distance, velocity, timestamp = self.odometer.run(revolutions, timestamp)
                 steering_angle = self.steerer.run(steering)
-                self.reading = self.bicycle.run(distance, steering_angle, timestamp)
+                pose = self.bicycle.run(distance, steering_angle, timestamp)
+                # the odometer's velocity is smoothed over cfg.ODOM_SMOOTHING
+                # readings; the kinematics' own is not
+                self.reading = (pose[0], velocity) + pose[2:]
 
     def update(self):
         """
@@ -126,6 +140,11 @@ class BicyclePose:
 
         return 0, 0, 0, 0, 0, 0, 0, 0, timestamp
 
+    def shutdown(self) -> None:
+        self.running = False
+        if self.tachometer:
+            self.tachometer.shutdown()
+
 
 class UnicyclePose:
     """
@@ -135,8 +154,7 @@ class UnicyclePose:
     """
     def __init__(self, cfg, poll_delay_secs:float=0):
         from donkeycar.parts.serial_port import SerialPort
-        from donkeycar.parts.tachometer import (SerialEncoder,
-                                                GpioEncoder, EncoderChannel)
+        from donkeycar.parts.tachometer import SerialEncoder, EncoderChannel
         from donkeycar.parts.odometer import Odometer
 
         # distance_per_revolution = cfg.ENCODER_PPR * cfg.MM_PER_TICK / 1000
@@ -154,14 +172,9 @@ class UnicyclePose:
         self.reading = (0, 0, 0, 0, 0, 0, 0, 0, None)
 
         if cfg.ENCODER_TYPE == "GPIO":
-            from donkeycar.parts import pins
             self.encoder = [
-                GpioEncoder(gpio_pin=pins.input_pin_by_id(cfg.ODOM_PIN),
-                        debounce_ns=cfg.ENCODER_DEBOUNCE_NS,
-                        debug=cfg.ODOM_DEBUG),
-                GpioEncoder(gpio_pin=pins.input_pin_by_id(cfg.ODOM_PIN_2),
-                            debounce_ns=cfg.ENCODER_DEBOUNCE_NS,
-                            debug=cfg.ODOM_DEBUG)
+                configured_gpio_encoder(cfg, cfg.ODOM_PIN, getattr(cfg, "ODOM_DATA_PIN", None)),
+                configured_gpio_encoder(cfg, cfg.ODOM_PIN_2, getattr(cfg, "ODOM_DATA_PIN_2", None))
             ]
         elif cfg.ENCODER_TYPE == "arduino":
             serial_encoder = SerialEncoder(serial_port=SerialPort(cfg.ODOM_SERIAL, cfg.ODOM_SERIAL_BAUDRATE), debug=cfg.ODOM_DEBUG)
@@ -223,7 +236,10 @@ class UnicyclePose:
                 left_distance, left_velocity, left_timestamp = self.odometer[0].run(left_revolutions, left_timestamp)
                 right_distance, right_velocity, right_timestamp = self.odometer[1].run(right_revolutions, right_timestamp)
 
-                self.reading = self.unicycle.run(left_distance, right_distance, right_timestamp)
+                pose = self.unicycle.run(left_distance, right_distance, right_timestamp)
+                # the odometers' velocities are smoothed over
+                # cfg.ODOM_SMOOTHING readings; the kinematics' own is not
+                self.reading = (pose[0], (left_velocity + right_velocity) / 2) + pose[2:]
 
     def update(self):
         """
@@ -260,3 +276,8 @@ class UnicyclePose:
             return self.reading
 
         return 0, 0, 0, 0, 0, 0, 0, 0, timestamp
+
+    def shutdown(self) -> None:
+        self.running = False
+        for tachometer in self.tachometer or []:
+            tachometer.shutdown()

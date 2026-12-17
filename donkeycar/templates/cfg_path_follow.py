@@ -61,6 +61,11 @@ USE_SSD1306_128_32 = False    # Enable the SSD_1306 OLED Display
 SSD1306_128_32_I2C_ROTATION = 0 # 0 = text is right-side up, 1 = rotated 90 degrees clockwise, 2 = 180 degrees (flipped), 3 = 270 degrees
 SSD1306_RESOLUTION = 1 # 1 = 128x32; 2 = 128x64
 
+# On an Arduino UNO Q, the I2C bus that the OLED display and a bno08x IMU are
+# on: 0 for the pins D20 (SDA) and D21 (SCL), 2 for A4 (SDA) and A5 (SCL).
+# None on every other board. See "I2C devices" in ARDUINO_UNO_Q_SETUP.md.
+UNOQ_I2C_BUS = None
+
 
 #
 # MEASURED ROBOT PROPERTIES
@@ -363,16 +368,26 @@ HAVE_ODOM_2 = False             # Do you have a second odometer/encoder as in a 
                                 # the second encoder is the right wheel encoder.
 ENCODER_TYPE = 'GPIO'           # What kind of encoder? GPIO|arduino.
                                 # - 'GPIO' refers to direct connect of a single-channel encoder to an RPi/Jetson GPIO header pin.
-                                #   Set ODOM_PIN to the gpio pin, based on board numbering.
+                                #   Set ODOM_PIN to the pin's specifier string, like "RPI_GPIO.BOARD.13",
+                                #   "PIGPIO.BCM.27" or, on an Arduino UNO Q, "UNOQ.D8".
                                 # - 'arduino' generically refers to any microcontroller connected over a serial port.
                                 #   Set ODOM_SERIAL to the serial port that connects the microcontroller.
-                                #   See 'arduino/encoder/encoder.ino' for an Arduino sketch that implements both a continuous and
-                                #    on demand protocol for sending readings from the microcontroller to the host.
-ENCODER_PPR = 20                # encoder's pulses (ticks) per revolution of encoder shaft.
-ENCODER_DEBOUNCE_NS = 0         # nanoseconds to wait before integrating subsequence encoder pulses.
-                                # For encoders with noisy transitions, this can be used to reject extra interrupts caused by noise.
-                                # If necessary, the exact value can be determined using an oscilliscope or logic analyzer or
-                                # simply by experimenting with various values.
+                                #   See 'arduino/mono_encoder/mono_encoder.ino' (single-channel) and
+                                #   'arduino/quadrature_encoder/quadrature_encoder.ino' for Arduino sketches that implement both a
+                                #   continuous and on demand protocol for sending readings from the microcontroller to the host.
+ENCODER_PPR = 20                # encoder's ticks per revolution of encoder shaft.  This depends on ENCODER_MODE: a wheel
+                                # with 20 slots gives 20 in "INTERRUPT" mode, but 40 in "DEBOUNCED" mode.  A quadrature encoder
+                                # (ODOM_DATA_PIN) gives twice its rated cycles per turn in both.
+ENCODER_MODE = "INTERRUPT"      # how pulses are counted when ENCODER_TYPE is 'GPIO': "INTERRUPT" or "DEBOUNCED".
+                                # - "INTERRUPT" counts one tick per pulse, as fast as they come.  It suits clean signals, such as
+                                #   high-resolution optical and Hall encoders.
+                                # - "DEBOUNCED" ignores contact bounce and noise, and counts both edges of each pulse, which doubles
+                                #   the resolution.  It suits mechanical encoders and the slotted wheels on cheap yellow motors.
+                                #   Only an Arduino UNO Q's pins ("UNOQ.D8") have it.  Above 312 pulses (625 ticks) per second
+                                #   it stops counting, so the car seems to stand still.
+ENCODER_PULL = "NONE"           # pull resistor on the encoder's input pin(s) when ENCODER_TYPE is 'GPIO': "NONE", "UP" or "DOWN".
+                                # Use "UP" for an encoder with an open-collector or open-drain output and no pull-up of its own.
+ENCODER_DEBOUNCE_NS = 0         # currently ignored; pulses on a GPIO encoder pin are not debounced.
 FORWARD_ONLY = 1
 FORWARD_REVERSE = 2
 FORWARD_REVERSE_STOP = 3
@@ -386,17 +401,24 @@ TACHOMETER_MODE=FORWARD_REVERSE # FORWARD_ONLY, FORWARD_REVERSE or FORWARD_REVER
                                 #   increments or decrements ticks accordingly.  In the case of a zero throttle, ticks will be
                                 #   incremented or decremented based on the last non-zero throttle; effectively modelling 'coasting'.
                                 #   This can work well in situations where the car will be making progress even when the throttle
-                                #   drops to zero.  For instance, in a race situatino where the car may coast to slow down but not
+                                #   drops to zero.  For instance, in a race situation where the car may coast to slow down but not
                                 #   actually stop.
                                 # - FORWARD_REVERSE_STOP uses the throttle value to decide if the car is moving forward or reverse or stopped.
-                                #   This works well for a slower moving robot in situations where the robot is changing direction; for instance4
+                                #   This works well for a slower moving robot in situations where the robot is changing direction; for instance
                                 #   when doing SLAM, the robot will explore the room slowly and may need to backup.
 MM_PER_TICK = WHEEL_RADIUS * 2 * 3.141592653589793 * 1000 / ENCODER_PPR           # How much travel with a single encoder tick, in mm. Roll you car a meter and divide total ticks measured by 1,000
 ODOM_SERIAL = '/dev/ttyACM0'    # serial port when ENCODER_TYPE is 'arduino'
 ODOM_SERIAL_BAUDRATE = 115200   # baud rate for serial port encoder
-ODOM_PIN = 13                   # if using ENCODER_TYPE=GPIO, which GPIO board mode pin to use as input
-ODOM_PIN_2 = 14                 # GPIO for second encoder in differential drivetrains
-ODOM_SMOOTHING = 1              # number of odometer readings to use when calculating velocity
+ODOM_PIN = "RPI_GPIO.BOARD.13"  # if using ENCODER_TYPE=GPIO, specifier of the pin to use as input.
+                                # The DC_TWO_WHEEL and DC_TWO_WHEEL_L298N defaults also use pin 13; change one if you use both.
+ODOM_PIN_2 = "RPI_GPIO.BOARD.29" # pin specifier for second encoder in differential drivetrains
+ODOM_DATA_PIN = None            # for a quadrature (two-channel) encoder, the pin of its data channel; ODOM_PIN is then its clock.
+                                # Only an Arduino UNO Q's pins ("UNOQ.D10") have this.  The encoder then measures direction itself,
+                                # whatever TACHOMETER_MODE says, and gives two ticks per cycle, so set ENCODER_PPR to twice its
+                                # rated cycles per turn.  If it counts backwards, swap its two pins here.
+ODOM_DATA_PIN_2 = None          # the same for the second encoder; on a differential drive it usually needs its pins swapped
+ODOM_SMOOTHING = 1              # number of odometer readings to use when calculating velocity ('enc/speed').
+                                # Readings are about 10 ms apart; more of them give a steadier speed that lags further behind.
 ODOM_DEBUG = False              # Write out values on vel and distance as it runs
 
 
@@ -435,7 +457,7 @@ USE_JOYSTICK_AS_DEFAULT = False      #when starting the manage.py, when True, wi
 JOYSTICK_MAX_THROTTLE = 0.5         #this scalar is multiplied with the -1 to 1 throttle value to limit the maximum throttle. This can help if you drop the controller or just don't need the full speed available.
 JOYSTICK_STEERING_SCALE = 1.0       #some people want a steering that is less sensitve. This scalar is multiplied with the steering -1 to 1. It can be negative to reverse dir.
 AUTO_RECORD_ON_THROTTLE = False     #if true, we will record whenever throttle is not zero. if false, you must manually toggle recording with some other trigger. Usually circle button on joystick.
-CONTROLLER_TYPE = 'xbox'            #(ps3|ps4|xbox|xbox-usb|pigpio_rc|nimbus|wiiu|F710|rc3|MM1|custom) custom uses JOYSTICK_BUTTON_NAMES, JOYSTICK_AXIS_NAMES, and CONTROLLER_BEHAVIOR_MAP generated with `donkey createjs`
+CONTROLLER_TYPE = 'xbox'            #(ps3|ps4|xbox|xbox-usb|pigpio_rc|UNOQ|nimbus|wiiu|F710|rc3|MM1|custom) custom uses JOYSTICK_BUTTON_NAMES, JOYSTICK_AXIS_NAMES, and CONTROLLER_BEHAVIOR_MAP generated with `donkey createjs`
 USE_NETWORKED_JS = False            #should we listen for remote joystick control over the network?
 NETWORK_JS_SERVER_IP = None         #when listening for network joystick control, which ip is serving this information
 JOYSTICK_DEADZONE = 0.01            # when non zero, this is the smallest throttle before recording triggered.
