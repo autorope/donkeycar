@@ -560,6 +560,7 @@ USE_JOYSTICK_AS_DEFAULT = False
 
 # --- autopilot: train off-board, run a .tflite here ---
 DEFAULT_MODEL_TYPE = "tflite_linear"
+TFLITE_NUM_THREADS = 2   # see "Autopilot speed" below
 ```
 
 `DRIVE_TRAIN_TYPE = "UNOQ"` and the `unoq_rc_hat` sketch, from earlier versions
@@ -598,6 +599,32 @@ If the drive train cannot reach the MCU you will see
 
 Train on a real machine and copy the `.tflite` across. Do not install
 tensorflow or torch on the board.
+
+### Autopilot speed
+
+The model runs on the CPU. The board has no NPU, and LiteRT's GPU support
+crashes on this processor. By default a `.tflite` model uses one core;
+`TFLITE_NUM_THREADS` lets it use more. Measured on the board with
+the autopilot driving, recording, a USB camera and the video page open, two
+30-second runs of each:
+
+| Model, loop rate | Default | 2 threads | 4 threads |
+|---|---|---|---|
+| `linear` 160×120, 20 Hz: loop rate | 19.7 Hz | 19.7 Hz | 19.6 Hz |
+| ... prediction time, median / 95% | 19 / 24 ms | 12 / 17 ms | 11 / 15 ms |
+| `linear` 160×120, 30 Hz: loop rate | 28.9 Hz | 29.1 Hz | 29.1 Hz |
+| ... loops that ran late | 15–19% | 1–2% | 2% |
+| `linear` 320×240, 20 Hz: loop rate | 10.2 Hz | 16.6 Hz | 18.8 Hz |
+
+The camera supplied a new frame every loop in all of these, and the CPU was
+about half busy at 160×120 whatever the setting. At 160×120 and 20 Hz the
+default is already fast enough; the setting matters for a 30 Hz loop or a
+larger image.
+
+**Use 2.** At 160×120 it is within about 1 ms of 4, and it leaves two cores
+for the camera, the web server and anything else you add. Use 4 only for a
+larger image, such as 320×240, where it is clearly faster. Three threads
+measured the same as four.
 
 ## Why the sketch is C++ and not Python
 

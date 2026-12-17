@@ -688,6 +688,10 @@ CACHE_POLICY = 'ARRAY'
 # MODEL OPTIMIZATION
 # Automatically create TFLite model for faster inference on Pi.
 CREATE_TF_LITE = True
+# CPU threads for running a .tflite model. None uses the library's default.
+# More threads can make each prediction faster, but leave less CPU for the
+# camera, web server and other parts.
+TFLITE_NUM_THREADS = None
 CREATE_TENSOR_RT = False
 SAVE_MODEL_AS_H5 = False
 SEND_BEST_MODEL_TO_PI = False

@@ -497,7 +497,8 @@ def get_model_by_type(model_type: str, cfg: 'Config') -> Union['KerasPilot', 'Fa
     logger.info(f'get_model_by_type: model type is: {model_type}')
     input_shape = (cfg.IMAGE_H, cfg.IMAGE_W, cfg.IMAGE_DEPTH)
     if 'tflite_' in model_type:
-        interpreter = TfLite()
+        interpreter = TfLite(
+            num_threads=getattr(cfg, 'TFLITE_NUM_THREADS', None))
         used_model_type = model_type.replace('tflite_', '')
     elif 'tensorrt_' in model_type:
         interpreter = TensorRT()

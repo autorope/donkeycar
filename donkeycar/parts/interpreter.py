@@ -311,10 +311,20 @@ class FastAIInterpreter(Interpreter):
 class TfLite(Interpreter):
     """
     This class wraps around the TensorFlow Lite interpreter.
+
+    :param num_threads: CPU threads to run the model on, or None for the
+                        library's default.
     """
 
-    def __init__(self):
+    def __init__(self, num_threads: int | None = None) -> None:
         super().__init__()
+        # bool is an int, and LiteRT would take True as one thread
+        if num_threads is not None and (
+                isinstance(num_threads, bool)
+                or not isinstance(num_threads, int) or num_threads < 1):
+            raise ValueError(f'TFLITE_NUM_THREADS must be None or a whole '
+                             f'number of at least 1, not {num_threads!r}')
+        self.num_threads = num_threads
         self.interpreter = None
         self.runner = None
         self.signatures = None
@@ -328,7 +338,11 @@ class TfLite(Interpreter):
             'TFlitePilot should load only .tflite files'
         logger.info(f'Loading model {model_path}')
         TfliteInterpreter = get_tflite_interpreter()
-        self.interpreter = TfliteInterpreter(model_path=model_path)
+        # only pass the option on when it is set, so that without it the
+        # interpreter is created exactly as it always was
+        options = {} if self.num_threads is None \
+            else {'num_threads': self.num_threads}
+        self.interpreter = TfliteInterpreter(model_path=model_path, **options)
         self.signatures = self.interpreter.get_signature_list()
         if not self.signatures:
             return self._load_via_tensor_api()
