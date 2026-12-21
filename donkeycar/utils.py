@@ -327,6 +327,10 @@ def map_range_float(x, X_min, X_max, Y_min, Y_max):
     '''
     X_range = X_max - X_min
     Y_range = Y_max - Y_min
+    if Y_range == 0:
+        # Every input maps to the same output (for example a motor
+        # with max_duty=0), so return it instead of dividing by zero.
+        return round(Y_min, 2)
     XY_ratio = X_range/Y_range
 
     y = ((x-X_min) / XY_ratio + Y_min)

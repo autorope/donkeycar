@@ -113,6 +113,13 @@ class TestMapRangeFloat(unittest.TestCase):
         assert 1.0 == map_range_float(1.0, 0, 1.0, 0, 1.0)
         assert 0.95 == map_range_float(0.95, 0, 1.0, 0, 1.0)
 
+    def test_equal_output_endpoints(self):
+        # A zero-width output range maps every input to that value
+        assert 0.0 == map_range_float(-1, -1, 1, 0, 0)
+        assert 0.0 == map_range_float(0, -1, 1, 0, 0)
+        assert 0.0 == map_range_float(1, -1, 1, 0, 0)
+        assert 0.5 == map_range_float(0.3, -1, 1, 0.5, 0.5)
+
     def test_negative(self):
         assert 0.0 == map_range_float(0, -100, 100, -1.0, 1.0)
         assert -1.0 == map_range_float(-100, -100, 100, -1.0, 1.0)
