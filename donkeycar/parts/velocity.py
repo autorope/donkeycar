@@ -1,5 +1,5 @@
 import math
-from donkeycar.utils import map_frange, sign
+from donkeycar.utils import clamp, map_frange, sign
 
 class VelocityNormalize:
     """
@@ -115,13 +115,15 @@ class StepSpeedController:
             return target_direction * map_frange(target_speed, self.min_speed, self.max_speed, self.min_throttle, 1.0)
 
         # 
-        # modify throttle
+        # modify throttle;
+        # speeds are absolute here, so use throttle in the target direction
         #
+        throttle *= target_direction
         if speed > target_speed:
             # too fast, slow down
             throttle -= self.step_size
-        elif speed > target_speed:
+        elif speed < target_speed:
             # too slow, speed up
             throttle += self.step_size
 
-        return target_direction * throttle
+        return target_direction * clamp(throttle, 0.0, 1.0)
